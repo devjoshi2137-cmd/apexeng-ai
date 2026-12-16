@@ -1132,6 +1132,50 @@ export default function App() {
                             {msg.result?.answer ? renderFormattedText(msg.result.answer) : null}
                           </div>
 
+                          {/* Dedicated Separated Key Equations & Formulas Block */}
+                          {msg.result?.equations && msg.result.equations.length > 0 && (
+                            <div className="bg-blue-950/25 rounded-xl p-4 border border-blue-500/30 space-y-3">
+                              <div className="flex items-center justify-between">
+                                <div className="flex items-center space-x-2">
+                                  <SlidersHorizontal className="w-3.5 h-3.5 text-blue-400" />
+                                  <h4 className="text-[11px] font-semibold uppercase tracking-wider text-blue-300">
+                                    Key Equations &amp; Formulas (Separated from Theory)
+                                  </h4>
+                                </div>
+                                <span className="text-[10px] text-slate-400">
+                                  {msg.result.equations.length} formula{msg.result.equations.length === 1 ? '' : 's'}
+                                </span>
+                              </div>
+                              <div className="grid grid-cols-1 gap-2.5">
+                                {msg.result.equations.map((eq, idx) => (
+                                  <div
+                                    key={idx}
+                                    className="rounded-xl bg-slate-950/90 border border-slate-800 p-3 space-y-1.5"
+                                  >
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="text-xs font-semibold text-blue-300">
+                                        {eq.name || `Equation ${idx + 1}`}
+                                      </span>
+                                      {eq.sourcePage && (
+                                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-cyan-500/10 text-cyan-300 border border-cyan-500/20 font-medium">
+                                          {eq.sourcePage}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="px-3 py-2 rounded-lg bg-slate-900 border border-blue-500/25 font-mono text-xs sm:text-sm text-cyan-200 overflow-x-auto whitespace-pre-wrap break-words">
+                                      {eq.formula}
+                                    </div>
+                                    {eq.meaning && (
+                                      <p className="text-[11px] text-slate-300/90 leading-relaxed">
+                                        {eq.meaning}
+                                      </p>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
                           {msg.result?.visualLimitations && (
                             <div className="rounded-xl border border-amber-500/30 bg-amber-950/30 p-3 flex items-start space-x-2 text-xs text-amber-200">
                               <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />

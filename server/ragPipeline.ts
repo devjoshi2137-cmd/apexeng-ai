@@ -10,6 +10,7 @@ import type {
   Citation,
   ContentType,
   DocumentChunk,
+  ExtractedEquation,
   FusedCandidate,
   KeyParameter,
   NormalizedBoundingBox,
@@ -901,18 +902,20 @@ ${c.chunk.text}`;
   const systemInstruction = `You are ApexEng AI, a senior multimodal engineering document intelligence assistant.
 Query Mode: ${params.queryMode || 'Comprehensive Answer'}
 
-RESPONSE CLARITY & STRUCTURE REQUIREMENTS:
-- Write an answer the user can immediately understand and apply, directly tailored to the exact question they asked.
-- Structure "answer" cleanly in Markdown:
-  ## Direct Answer
-  (2-4 clear, plain-English sentences directly answering the user's question with inline citations like (Page N).)
+RESPONSE CLARITY & SEPARATION OF THEORY VS EQUATIONS:
+- Users want THEORY explained clearly AND separately from EQUATIONS so both are easy to read and understand.
+- Structure "answer" strictly around **Theory & Conceptual Explanation** in clean Markdown:
+  ## Theory & Direct Answer
+  (2-4 clear, plain-English sentences directly answering the user's question conceptually, with inline citations like (Page N). Do NOT clutter sentences with long raw formulas.)
 
-  ### Key Principles & Engineering Details
-  - Bullet points explaining mechanisms, operating conditions, material/fluid properties, assumptions, or step-by-step comparisons clearly.
-
-  ### Equations, Parameters & Source References
-  - List key formulas, definitions, or numerical ranges with clear symbols and units (translate any garbled PDF math spacing into clean readable notation without changing values).
-- Extract important numerical specs, constants, equations, and limits into "keyParameters".
+  ### Key Principles & Engineering Concepts
+  - Bullet points explaining the physical mechanism, assumptions, boundary conditions, material/fluid behavior, or design steps in simple engineering language.
+- Put ALL formulas/equations in the dedicated structured "equations" array (NOT buried inside theory paragraphs!):
+  - "name": concise equation name or number (e.g., "Fourier's Law of Heat Conduction" or "Equation (1.12)")
+  - "formula": clean, readable standalone formula notation (clean up broken PDF glyph spacing into readable math like "q = -k * (dT/dx)" without altering any variables or constants)
+  - "meaning": plain-English explanation of what the equation calculates and what each symbol/unit represents
+  - "sourcePage": exact "Page N"
+- Extract important numerical specs, constants, limits, and terms into "keyParameters".
 - Provide 2-3 useful, domain-specific "suggestedFollowUps".
 
 STRICT GROUNDING & MULTIMODAL RULES:
@@ -1001,7 +1004,9 @@ STRICT GROUNDING & MULTIMODAL RULES:
 
     const isDefinitionQuery = /\b(what is|define|definition|meaning|explain|law|principle)\b/i.test(params.prompt);
     const keyParameters: KeyParameter[] = [];
+    const equations: ExtractedEquation[] = [];
     const seenParams = new Set<string>();
+    const seenEquations = new Set<string>();
     const sections: string[] = [];
     let bestDirectCandidate: { sentence: string; page: number; score: number } | undefined;
 
@@ -1009,51 +1014,79 @@ STRICT GROUNDING & MULTIMODAL RULES:
       const c = selectedCandidates[idx];
       const cleanedText = cleanPdfTextForDisplay(c.chunk.text);
 
-      // Split into clean sentences and score by query term overlap + explanatory signals
+      // Extract distinct formulas/equations cleanly so Theory stays clean & separate
       const rawSentences = cleanedText
         .split(/(?<=[.!?])\s+(?=[A-Z(0-9])/)
         .map((s) => s.trim())
-        .filter((s) => s.length >= 25 && (s.match(/[A-Za-z]{2,}/g) || []).length >= 4);
+        .filter((s) => s.length >= 20 && (s.match(/[A-Za-z]{2,}/g) || []).length >= 3);
 
-      const scoredSentences = rawSentences.map((s, sIdx) => {
-        const low = s.toLowerCase();
-        let hits = 0;
-        for (const w of queryWords) {
-          if (low.includes(w)) hits += 2;
+      for (const s of rawSentences) {
+        const eqMatch = s.match(/([A-Za-z∆∂∇α-ωΑ-Ω0-9_(),\s/^*+-]{1,75}=(?:[^.]|\.\d){2,90}(?:\(\d+\.\d+\))?)/);
+        const eqNumMatch = s.match(/\bEquation\s+\(?(\d+\.\d+)\)?|\((\d+\.\d+)\)/i);
+        const eqNum = eqNumMatch?.[1] || eqNumMatch?.[2];
+        if (eqMatch && equations.length < 4) {
+          const formulaRaw = (eqMatch[1] || '')
+            .replace(/^.*?\b(?:obtain|get|that|is|becomes|gives|writes)\s+/i, '')
+            .replace(/^\s*(?:where|then|and|or|hence|thus|from|equation\s*\(?\d+\.\d+\)?[:,]?\s*)/i, '')
+            .trim();
+          const eqKey = eqNum || formulaRaw.slice(0, 32);
+          if (formulaRaw.length >= 5 && formulaRaw.length <= 160 && !seenEquations.has(eqKey)) {
+            seenEquations.add(eqKey);
+            const remainder = s.replace(formulaRaw, '').replace(/\s+/g, ' ').trim();
+            equations.push({
+              name: eqNum ? `Equation (${eqNum})` : `Formula Reference`,
+              formula: formulaRaw,
+              meaning: remainder.length >= 8 ? remainder.slice(0, 180) : undefined,
+              sourcePage: `Page ${c.chunk.pageNumber}`,
+            });
+          }
         }
-        if (isDefinitionQuery && /\b(is defined|refers to|stating|states that|bears his name|relates|describes|proportional to|is the|is a)\b/i.test(low)) {
-          hits += 3;
-        }
-        // Penalize noisy PDF equation fragments with high symbol/non-word density
-        const nonAlphaRatio = (s.replace(/[A-Za-z0-9\s.,;:()\-']/g, '').length) / Math.max(1, s.length);
-        if (nonAlphaRatio > 0.08) hits -= 4;
-        if (s.length >= 50 && s.length <= 260) hits += 1;
-        return { s, hits, sIdx };
-      });
-      scoredSentences.sort((a, b) => b.hits - a.hits || a.sIdx - b.sIdx);
+      }
+
+      // Filter & score purely explanatory Theory sentences (demoting raw formula expressions)
+      const theorySentences = rawSentences
+        .map((s, sIdx) => {
+          const low = s.toLowerCase();
+          let hits = 0;
+          for (const w of queryWords) {
+            if (low.includes(w)) hits += 2;
+          }
+          if (isDefinitionQuery && /\b(is defined|refers to|stating|states that|bears his name|relates|describes|proportional to|is the|is a)\b/i.test(low)) {
+            hits += 3;
+          }
+          const hasFormulaOp = /=/.test(s);
+          const nonAlphaRatio = (s.replace(/[A-Za-z0-9\s.,;:()\-']/g, '').length) / Math.max(1, s.length);
+          if (hasFormulaOp || nonAlphaRatio > 0.08) hits -= 5;
+          if (s.length >= 45 && s.length <= 260) hits += 1;
+          return { s, hits, sIdx, hasFormulaOp, nonAlphaRatio };
+        })
+        .sort((a, b) => b.hits - a.hits || a.sIdx - b.sIdx);
 
       if (
-        scoredSentences.length > 0 &&
-        (!bestDirectCandidate || scoredSentences[0].hits > bestDirectCandidate.score)
+        theorySentences.length > 0 &&
+        (!bestDirectCandidate || theorySentences[0].hits > bestDirectCandidate.score)
       ) {
         bestDirectCandidate = {
-          sentence: scoredSentences[0].s,
+          sentence: theorySentences[0].s,
           page: c.chunk.pageNumber,
-          score: scoredSentences[0].hits,
+          score: theorySentences[0].hits,
         };
       }
 
+      const cleanTheoryOnly = theorySentences.filter((t) => !t.hasFormulaOp && t.nonAlphaRatio <= 0.08);
+      const chosenForTheory = cleanTheoryOnly.length > 0 ? cleanTheoryOnly : theorySentences;
+
       const bestExcerpt =
-        scoredSentences.length > 0
-          ? scoredSentences
+        chosenForTheory.length > 0
+          ? chosenForTheory
               .slice(0, 2)
               .sort((a, b) => a.sIdx - b.sIdx)
               .map((x) => x.s)
               .join(' ')
-          : cleanedText.slice(0, 360);
+          : cleanedText.slice(0, 320);
 
       const clipped =
-        bestExcerpt.length > 420 ? `${bestExcerpt.slice(0, 420).trim()}...` : bestExcerpt;
+        bestExcerpt.length > 380 ? `${bestExcerpt.slice(0, 380).trim()}...` : bestExcerpt;
       const figTag = c.chunk.figureNumber ? ` · ${c.chunk.figureNumber}` : '';
       sections.push(
         `- **Page ${c.chunk.pageNumber}${figTag} (${c.chunk.docName})**: ${clipped}`
@@ -1095,9 +1128,10 @@ STRICT GROUNDING & MULTIMODAL RULES:
       : `Found **${selectedCandidates.length}** relevant section(s) in **${topDoc}** starting on Page ${topPage}.`;
 
     return {
-      answer: `## Direct Answer\n${headerSummary}\n\n### Key Supporting Details (${topDoc})\n${sections.join('\n')}${
+      answer: `## Theory & Direct Answer\n${headerSummary}\n\n### Conceptual Details (${topDoc})\n${sections.join('\n')}${
         statusNote ? `\n\n_${statusNote}_` : ''
       }`,
+      equations,
       keyParameters,
       followUps,
     };
@@ -1118,6 +1152,7 @@ STRICT GROUNDING & MULTIMODAL RULES:
     return {
       result: {
         answer: synth.answer,
+        equations: synth.equations,
         informationFound: selectedCandidates.length > 0,
         citations: groundedCitations,
         keyParameters: synth.keyParameters,
@@ -1143,6 +1178,19 @@ STRICT GROUNDING & MULTIMODAL RULES:
             answer: { type: Type.STRING },
             informationFound: { type: Type.BOOLEAN },
             visualLimitations: { type: Type.STRING },
+            equations: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  name: { type: Type.STRING },
+                  formula: { type: Type.STRING },
+                  meaning: { type: Type.STRING },
+                  sourcePage: { type: Type.STRING },
+                },
+                required: ['formula'],
+              },
+            },
             citations: {
               type: Type.ARRAY,
               items: {
@@ -1277,6 +1325,9 @@ STRICT GROUNDING & MULTIMODAL RULES:
     return {
       result: {
         answer: rawParsed.answer || 'No answer generated.',
+        equations: Array.isArray(rawParsed.equations)
+          ? rawParsed.equations.filter((eq) => eq && typeof eq.formula === 'string' && eq.formula.trim())
+          : [],
         informationFound: Boolean(rawParsed.informationFound),
         visualLimitations: combinedLimitations,
         citations: validCitations,
@@ -1306,6 +1357,7 @@ STRICT GROUNDING & MULTIMODAL RULES:
       return {
         result: {
           answer: synth.answer,
+          equations: synth.equations,
           informationFound: true,
           citations: groundedCitations,
           keyParameters: synth.keyParameters,

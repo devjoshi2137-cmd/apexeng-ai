@@ -354,8 +354,16 @@ export interface RetrievalDiagnostics {
   }>;
 }
 
+export interface ExtractedEquation {
+  name?: string;
+  formula: string;
+  meaning?: string;
+  sourcePage?: string;
+}
+
 export interface RAGResponse {
   answer: string;
+  equations?: ExtractedEquation[];
   citations: Citation[];
   keyParameters: KeyParameter[];
   confidenceScore: number;

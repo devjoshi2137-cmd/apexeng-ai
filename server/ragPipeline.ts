@@ -224,11 +224,14 @@ async function generateContentWithModelFallback(
     } catch (err) {
       lastErr = err;
       const msg = err instanceof Error ? err.message : String(err);
-      const isModelNotFound = /404|not found|unsupported|does not exist|invalid model/i.test(msg);
-      if (!isModelNotFound) {
+      const canFallback =
+        /404|not found|unsupported|does not exist|invalid model|429|RESOURCE_EXHAUSTED|503|quota/i.test(
+          msg
+        );
+      if (!canFallback) {
         throw err;
       }
-      console.warn(`[Gemini] Model "${model}" unavailable, trying next fallback:`, msg);
+      console.warn(`[Gemini] Model "${model}" unavailable/throttled, trying next fallback:`, msg);
     }
   }
 
@@ -244,7 +247,7 @@ async function rerankCandidatesWithGemini(
   reranked: FusedCandidate[];
   modelUsed: string;
 }> {
-  const pool = candidates.slice(0, Math.min(20, Math.max(topN * 2, 12)));
+  const pool = candidates.slice(0, Math.min(12, Math.max(topN * 2, 8)));
   if (pool.length === 0) {
     return { reranked: [], modelUsed: config.geminiRerankModel };
   }
@@ -254,7 +257,7 @@ async function rerankCandidatesWithGemini(
       (c, i) =>
         `[CANDIDATE ${i}] chunkId="${c.chunk.id}" doc="${c.chunk.docName}" page=${c.chunk.pageNumber} type="${c.chunk.contentType}"${
           c.chunk.figureNumber ? ` figure="${c.chunk.figureNumber}"` : ''
-        }\n${c.chunk.text.slice(0, 1400)}`
+        }\n${c.chunk.text.slice(0, 1000)}`
     )
     .join('\n\n---\n\n');
 
@@ -722,6 +725,20 @@ export async function runHybridRAGQuery(params: {
     };
   }
 
+  // Demote Table-of-Contents dot-leader chunks when real explanatory sections exist
+  const wantsToc = /\b(table of contents|contents|chapters|outline|syllabus|index)\b/i.test(params.prompt);
+  if (!wantsToc && rrfOutcome.fused.length > 1) {
+    const isTocText = (t: string) => {
+      const dotLeaders = (t.match(/\.{4,}\s*\d+/g) || []).length;
+      return dotLeaders >= 2 || (/^\s*[ivxlcdm]+\s*\|\s*contents\b/i.test(t) && dotLeaders >= 1);
+    };
+    const nonToc = rrfOutcome.fused.filter((c) => !isTocText(c.chunk.text));
+    const tocOnly = rrfOutcome.fused.filter((c) => isTocText(c.chunk.text));
+    if (nonToc.length > 0 && tocOnly.length > 0) {
+      rrfOutcome.fused = [...nonToc, ...tocOnly];
+    }
+  }
+
   // Stage 7: Dedicated Reranking
   let selectedCandidates: FusedCandidate[] = [];
   const rerankStart = Date.now();
@@ -884,6 +901,20 @@ ${c.chunk.text}`;
   const systemInstruction = `You are ApexEng AI, a senior multimodal engineering document intelligence assistant.
 Query Mode: ${params.queryMode || 'Comprehensive Answer'}
 
+RESPONSE CLARITY & STRUCTURE REQUIREMENTS:
+- Write an answer the user can immediately understand and apply, directly tailored to the exact question they asked.
+- Structure "answer" cleanly in Markdown:
+  ## Direct Answer
+  (2-4 clear, plain-English sentences directly answering the user's question with inline citations like (Page N).)
+
+  ### Key Principles & Engineering Details
+  - Bullet points explaining mechanisms, operating conditions, material/fluid properties, assumptions, or step-by-step comparisons clearly.
+
+  ### Equations, Parameters & Source References
+  - List key formulas, definitions, or numerical ranges with clear symbols and units (translate any garbled PDF math spacing into clean readable notation without changing values).
+- Extract important numerical specs, constants, equations, and limits into "keyParameters".
+- Provide 2-3 useful, domain-specific "suggestedFollowUps".
+
 STRICT GROUNDING & MULTIMODAL RULES:
 1. Answer EXCLUSIVELY using the provided text EVIDENCE passages AND any attached diagram/page images. Never fabricate values, standards, figure numbers, or citations.
 2. When explaining diagrams, flowcharts, circuits, graphs, or tables, describe component relationships, flow directions, inputs/outputs, and readable values clearly, and explicitly distinguish observed PDF evidence from engineering interpretation.
@@ -952,37 +983,65 @@ STRICT GROUNDING & MULTIMODAL RULES:
       };
     });
 
+  const cleanPdfTextForDisplay = (raw: string): string =>
+    raw
+      .replace(/[\u20d0-\u20ff\u2500-\u257f\uf000-\uf8ff]+/g, ' ')
+      .replace(/-\s+/g, '')
+      .replace(/\.{4,}/g, ' ')
+      .replace(/\|/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
   const buildExtractiveSummaryResponse = (statusNote?: string) => {
+    const stopWords = new Set(['what', 'which', 'where', 'when', 'does', 'that', 'this', 'with', 'from', 'have', 'about', 'into', 'explain', 'define', 'describe']);
     const queryWords = params.prompt
       .toLowerCase()
       .split(/[^a-z0-9.+-]+/)
-      .filter((w) => w.length >= 3);
+      .filter((w) => w.length >= 3 && !stopWords.has(w));
 
+    const isDefinitionQuery = /\b(what is|define|definition|meaning|explain|law|principle)\b/i.test(params.prompt);
     const keyParameters: KeyParameter[] = [];
     const seenParams = new Set<string>();
     const sections: string[] = [];
+    let bestDirectCandidate: { sentence: string; page: number; score: number } | undefined;
 
-    selectedCandidates.slice(0, 4).forEach((c, idx) => {
-      const cleanedText = c.chunk.text
-        .replace(/\|/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
+    for (let idx = 0; idx < Math.min(4, selectedCandidates.length); idx++) {
+      const c = selectedCandidates[idx];
+      const cleanedText = cleanPdfTextForDisplay(c.chunk.text);
 
-      // Split into sentences and score by query term overlap so key definitions come first
+      // Split into clean sentences and score by query term overlap + explanatory signals
       const rawSentences = cleanedText
         .split(/(?<=[.!?])\s+(?=[A-Z(0-9])/)
         .map((s) => s.trim())
-        .filter((s) => s.length >= 25);
+        .filter((s) => s.length >= 25 && (s.match(/[A-Za-z]{2,}/g) || []).length >= 4);
 
       const scoredSentences = rawSentences.map((s, sIdx) => {
         const low = s.toLowerCase();
         let hits = 0;
         for (const w of queryWords) {
-          if (low.includes(w)) hits += 1;
+          if (low.includes(w)) hits += 2;
         }
+        if (isDefinitionQuery && /\b(is defined|refers to|stating|states that|bears his name|relates|describes|proportional to|is the|is a)\b/i.test(low)) {
+          hits += 3;
+        }
+        // Penalize noisy PDF equation fragments with high symbol/non-word density
+        const nonAlphaRatio = (s.replace(/[A-Za-z0-9\s.,;:()\-']/g, '').length) / Math.max(1, s.length);
+        if (nonAlphaRatio > 0.08) hits -= 4;
+        if (s.length >= 50 && s.length <= 260) hits += 1;
         return { s, hits, sIdx };
       });
       scoredSentences.sort((a, b) => b.hits - a.hits || a.sIdx - b.sIdx);
+
+      if (
+        scoredSentences.length > 0 &&
+        (!bestDirectCandidate || scoredSentences[0].hits > bestDirectCandidate.score)
+      ) {
+        bestDirectCandidate = {
+          sentence: scoredSentences[0].s,
+          page: c.chunk.pageNumber,
+          score: scoredSentences[0].hits,
+        };
+      }
 
       const bestExcerpt =
         scoredSentences.length > 0
@@ -991,13 +1050,13 @@ STRICT GROUNDING & MULTIMODAL RULES:
               .sort((a, b) => a.sIdx - b.sIdx)
               .map((x) => x.s)
               .join(' ')
-          : cleanedText.slice(0, 380);
+          : cleanedText.slice(0, 360);
 
       const clipped =
         bestExcerpt.length > 420 ? `${bestExcerpt.slice(0, 420).trim()}...` : bestExcerpt;
-      const figTag = c.chunk.figureNumber ? ` (${c.chunk.figureNumber})` : '';
+      const figTag = c.chunk.figureNumber ? ` · ${c.chunk.figureNumber}` : '';
       sections.push(
-        `• **${c.chunk.docName} — Page ${c.chunk.pageNumber}${figTag}**: ${clipped}`
+        `- **Page ${c.chunk.pageNumber}${figTag} (${c.chunk.docName})**: ${clipped}`
       );
 
       // Extract equation references or named technical parameters present in the chunk
@@ -1006,7 +1065,7 @@ STRICT GROUNDING & MULTIMODAL RULES:
       if (eqNum && !seenParams.has(`Eq.${eqNum}`) && keyParameters.length < 4) {
         seenParams.add(`Eq.${eqNum}`);
         keyParameters.push({
-          parameter: `Referenced Equation`,
+          parameter: 'Referenced Equation',
           value: `Equation (${eqNum})`,
           sourcePage: `Page ${c.chunk.pageNumber}`,
         });
@@ -1014,7 +1073,7 @@ STRICT GROUNDING & MULTIMODAL RULES:
       if (idx === 0 && c.matchedTerms.length > 0 && !seenParams.has('matched')) {
         seenParams.add('matched');
         keyParameters.push({
-          parameter: 'Matched Technical Terms',
+          parameter: 'Key Query Matches',
           value: c.matchedTerms
             .slice(0, 5)
             .map((m) => m.term)
@@ -1022,17 +1081,21 @@ STRICT GROUNDING & MULTIMODAL RULES:
           sourcePage: `Page ${c.chunk.pageNumber}`,
         });
       }
-    });
+    }
 
-    const topPage = selectedCandidates[0]?.chunk.pageNumber ?? 1;
+    const topPage = bestDirectCandidate?.page ?? selectedCandidates[0]?.chunk.pageNumber ?? 1;
     const topDoc = selectedCandidates[0]?.chunk.docName ?? 'selected PDF';
     const followUps: string[] = [
       `Summarize equations and assumptions on Page ${topPage} of ${topDoc}`,
-      `Show derivations or boundary conditions related to ${queryWords.slice(0, 3).join(' ') || params.prompt}`,
+      `Explain practical engineering applications of ${queryWords.slice(0, 3).join(' ') || params.prompt}`,
     ];
 
+    const headerSummary = bestDirectCandidate
+      ? `${bestDirectCandidate.sentence} *(Page ${bestDirectCandidate.page})*`
+      : `Found **${selectedCandidates.length}** relevant section(s) in **${topDoc}** starting on Page ${topPage}.`;
+
     return {
-      answer: `Based on the indexed engineering passages from **${topDoc}** and **${selectedCandidates.length}** verified source section(s):\n\n${sections.join('\n\n')}${
+      answer: `## Direct Answer\n${headerSummary}\n\n### Key Supporting Details (${topDoc})\n${sections.join('\n')}${
         statusNote ? `\n\n_${statusNote}_` : ''
       }`,
       keyParameters,

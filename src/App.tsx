@@ -90,9 +90,16 @@ function renderFormattedText(text: string): React.ReactNode {
       });
     };
 
+    if (trimmed.startsWith('#### ')) {
+      return (
+        <h5 key={idx} className="text-xs font-semibold uppercase tracking-wider text-cyan-300 mt-2 mb-0.5">
+          {renderInline(trimmed.slice(5))}
+        </h5>
+      );
+    }
     if (trimmed.startsWith('### ')) {
       return (
-        <h4 key={idx} className="text-sm font-semibold text-cyan-300 mt-2 mb-1">
+        <h4 key={idx} className="text-sm font-semibold text-cyan-300 mt-2.5 mb-1">
           {renderInline(trimmed.slice(4))}
         </h4>
       );
@@ -104,11 +111,22 @@ function renderFormattedText(text: string): React.ReactNode {
         </h3>
       );
     }
-    if (trimmed.startsWith('- ') || trimmed.startsWith('* ')) {
+    if (trimmed.startsWith('- ') || trimmed.startsWith('* ') || trimmed.startsWith('• ')) {
       return (
         <div key={idx} className="flex items-start space-x-2 pl-1">
-          <span className="text-cyan-400 mt-1.5 w-1.5 h-1.5 rounded-full bg-cyan-400 shrink-0" />
+          <span className="text-cyan-400 mt-2 w-1.5 h-1.5 rounded-full bg-cyan-400 shrink-0" />
           <span className="flex-1">{renderInline(trimmed.slice(2))}</span>
+        </div>
+      );
+    }
+    const numMatch = trimmed.match(/^(\d+)\.\s+(.+)$/);
+    if (numMatch) {
+      return (
+        <div key={idx} className="flex items-start space-x-2 pl-1">
+          <span className="text-cyan-400 font-mono text-xs font-semibold mt-0.5 shrink-0">
+            {numMatch[1]}.
+          </span>
+          <span className="flex-1">{renderInline(numMatch[2])}</span>
         </div>
       );
     }

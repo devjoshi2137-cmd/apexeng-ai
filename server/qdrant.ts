@@ -254,8 +254,14 @@ class QdrantVectorStore {
 
   async getStatus(): Promise<QdrantStatus> {
     const client = this.getClient();
+    const timeoutMs = 2500;
     try {
-      const collections = await client.getCollections();
+      const collections = await Promise.race([
+        client.getCollections(),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error(`Qdrant connection timed out after ${timeoutMs}ms`)), timeoutMs)
+        ),
+      ]);
       const exists = collections.collections.some((c) => c.name === config.qdrantCollection);
       if (!exists) {
         return {

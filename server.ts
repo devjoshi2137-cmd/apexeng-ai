@@ -293,13 +293,27 @@ app.get('/api/health', async (req, res) => {
   const isHealthy = qdrantStatus.connected && gemini.state === 'CONNECTED';
 
   const pendingJobs = docs
-    .filter((d) => d.status !== 'indexed' && d.status !== 'text_indexed')
+    .filter(
+      (d) =>
+        (d.status !== 'indexed' && d.status !== 'text_indexed') ||
+        Boolean(d.stageErrors && Object.keys(d.stageErrors).length > 0)
+    )
     .map((d) => {
       const pendingStages: string[] = [];
       if (!d.bm25Indexed) pendingStages.push('Text & BM25');
-      if (config.geminiApiKey && !d.textIndexed) pendingStages.push('Embeddings & Qdrant');
-      if (config.geminiApiKey && d.multimodalStatus !== 'completed' && d.multimodalStatus !== 'skipped') {
+      if (qdrantStatus.connected && config.geminiApiKey && !d.textIndexed) {
+        pendingStages.push('Embeddings & Qdrant');
+      }
+      if (
+        qdrantStatus.connected &&
+        config.geminiApiKey &&
+        d.multimodalStatus !== 'completed' &&
+        d.multimodalStatus !== 'skipped'
+      ) {
         pendingStages.push('Multimodal Visuals');
+      }
+      if (d.stageErrors?.embeddingsGenerated && !pendingStages.includes('Embeddings & Qdrant')) {
+        pendingStages.push('Embeddings Retry');
       }
       return {
         docId: d.id,
@@ -329,7 +343,8 @@ app.get('/api/health', async (req, res) => {
         (d) =>
           d.bm25Indexed &&
           !d.textIndexed &&
-          (Boolean(d.stageErrors?.embeddingsGenerated) || Boolean(config.geminiApiKey))
+          (Boolean(d.stageErrors?.embeddingsGenerated) ||
+            (Boolean(config.geminiApiKey) && qdrantStatus.connected))
       ).length,
       multimodalComplete: docs.filter((d) => d.multimodalStatus === 'completed').length,
       processing: docs.filter((d) =>

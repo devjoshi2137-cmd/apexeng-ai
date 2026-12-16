@@ -69,6 +69,14 @@ const PROCESSING_STATUSES = new Set([
   'verifying',
 ]);
 
+function formatConciseError(msg: string): string {
+  if (/429|RESOURCE_EXHAUSTED|quota/i.test(msg)) {
+    const m = msg.match(/retry in\s+(\d+(?:\.\d+)?s)/i);
+    return `Gemini Free Tier rate limit reached (30,000 tokens/min)${m ? ` — retry in ${m[1]}` : ''}. Partial progress saved; BM25 search works immediately.`;
+  }
+  return msg.length > 260 ? `${msg.slice(0, 260)}...` : msg;
+}
+
 function formatDuration(ms: number | null | undefined): string {
   if (ms === null || ms === undefined) return '—';
   const sec = Math.round(ms / 1000);
@@ -333,7 +341,9 @@ export const VaultView: React.FC<VaultViewProps> = ({
                     </div>
                   )}
 
-                  <p className="text-xs text-slate-300/90 leading-relaxed">{doc.statusMessage}</p>
+                  <p className="text-xs text-slate-300/90 leading-relaxed">
+                    {formatConciseError(doc.statusMessage)}
+                  </p>
 
                   {doc.lastErrorDetails && (
                     <div className="rounded-lg bg-red-950/40 border border-red-500/30 p-2 text-[11px] text-red-200 space-y-0.5">
@@ -345,7 +355,7 @@ export const VaultView: React.FC<VaultViewProps> = ({
                           : ''}
                       </div>
                       <div className="text-red-200/90 break-words">
-                        {doc.lastErrorDetails.message}
+                        {formatConciseError(doc.lastErrorDetails.message)}
                       </div>
                     </div>
                   )}

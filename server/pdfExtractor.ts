@@ -485,113 +485,142 @@ export async function extractPdfText(
     let completedPages = 0;
 
     const extractSinglePage = async (pageNum: number) => {
-      const page = await pdfDoc.getPage(pageNum);
-      const viewport = page.getViewport({ scale: 1 });
-      const textContent = await page.getTextContent();
-      const { text, lines, captions } = reconstructPageTextAndBlocks(
-        textContent.items as TextItemLike[],
-        viewport.width,
-        viewport.height
-      );
-      const nonWhitespaceChars = text.replace(/\s+/g, '').length;
-      totalChars += nonWhitespaceChars;
+      try {
+        const page = await pdfDoc.getPage(pageNum);
+        const viewport = page.getViewport({ scale: 1 });
+        const textContent = await page.getTextContent();
+        const { text, lines, captions } = reconstructPageTextAndBlocks(
+          textContent.items as TextItemLike[],
+          viewport.width,
+          viewport.height
+        );
+        const nonWhitespaceChars = text.replace(/\s+/g, '').length;
+        totalChars += nonWhitespaceChars;
 
-      const embeddedBoxes: DetectedRawBox[] = [];
-      const vectorPrimitives: DetectedRawBox[] = [];
+        const embeddedBoxes: DetectedRawBox[] = [];
+        const vectorPrimitives: DetectedRawBox[] = [];
 
-      if (enableVisualDetection) {
-        const opList = await page.getOperatorList();
-        const ctmStack: Matrix[] = [];
-        let ctm: Matrix = [1, 0, 0, 1, 0, 0];
+        if (enableVisualDetection) {
+          const opList = await page.getOperatorList();
+          const ctmStack: Matrix[] = [];
+          let ctm: Matrix = [1, 0, 0, 1, 0, 0];
 
-        for (let i = 0; i < opList.fnArray.length; i++) {
-          const fn = opList.fnArray[i];
-          const args = opList.argsArray[i];
+          for (let i = 0; i < opList.fnArray.length; i++) {
+            const fn = opList.fnArray[i];
+            const args = opList.argsArray[i];
 
-          if (fn === OPS.save) {
-            ctmStack.push([...ctm] as Matrix);
-          } else if (fn === OPS.restore) {
-            ctm = ctmStack.pop() || [1, 0, 0, 1, 0, 0];
-          } else if (fn === OPS.transform && Array.isArray(args) && args.length >= 6) {
-            ctm = multiplyMatrices(ctm, args as Matrix);
-          } else if (
-            fn === OPS.paintImageXObject ||
-            fn === OPS.paintInlineImageXObject ||
-            fn === OPS.paintImageMaskXObject ||
-            fn === OPS.paintImageXObjectRepeat
-          ) {
-            const corners = [
-              applyTransform(ctm, 0, 0),
-              applyTransform(ctm, 1, 0),
-              applyTransform(ctm, 0, 1),
-              applyTransform(ctm, 1, 1),
-            ];
-            const xs = corners.map((c) => c[0]);
-            const ys = corners.map((c) => c[1]);
-            const box: DetectedRawBox = {
-              minX: Math.min(...xs),
-              minY: Math.min(...ys),
-              maxX: Math.max(...xs),
-              maxY: Math.max(...ys),
-              sourceKind: 'embedded_image',
-            };
-            if (box.maxX - box.minX >= 36 && box.maxY - box.minY >= 36) {
-              embeddedBoxes.push(box);
-            }
-          } else if (fn === OPS.constructPath && Array.isArray(args)) {
-            const minMax = args[2] as ArrayLike<number> | null | undefined;
-            if (minMax && typeof minMax.length === 'number' && minMax.length >= 4) {
-              const p0 = applyTransform(ctm, minMax[0], minMax[1]);
-              const p1 = applyTransform(ctm, minMax[2], minMax[1]);
-              const p2 = applyTransform(ctm, minMax[0], minMax[3]);
-              const p3 = applyTransform(ctm, minMax[2], minMax[3]);
-              const xs = [p0[0], p1[0], p2[0], p3[0]];
-              const ys = [p0[1], p1[1], p2[1], p3[1]];
-              vectorPrimitives.push({
+            if (fn === OPS.save) {
+              ctmStack.push([...ctm] as Matrix);
+            } else if (fn === OPS.restore) {
+              ctm = ctmStack.pop() || [1, 0, 0, 1, 0, 0];
+            } else if (fn === OPS.transform && Array.isArray(args) && args.length >= 6) {
+              ctm = multiplyMatrices(ctm, args as Matrix);
+            } else if (
+              fn === OPS.paintImageXObject ||
+              fn === OPS.paintInlineImageXObject ||
+              fn === OPS.paintImageMaskXObject ||
+              fn === OPS.paintImageXObjectRepeat
+            ) {
+              const corners = [
+                applyTransform(ctm, 0, 0),
+                applyTransform(ctm, 1, 0),
+                applyTransform(ctm, 0, 1),
+                applyTransform(ctm, 1, 1),
+              ];
+              const xs = corners.map((c) => c[0]);
+              const ys = corners.map((c) => c[1]);
+              const box: DetectedRawBox = {
                 minX: Math.min(...xs),
                 minY: Math.min(...ys),
                 maxX: Math.max(...xs),
                 maxY: Math.max(...ys),
-                sourceKind: 'vector_region',
-              });
+                sourceKind: 'embedded_image',
+              };
+              if (box.maxX - box.minX >= 36 && box.maxY - box.minY >= 36) {
+                embeddedBoxes.push(box);
+              }
+            } else if (fn === OPS.constructPath && Array.isArray(args)) {
+              const minMax = args[2] as ArrayLike<number> | null | undefined;
+              if (minMax && typeof minMax.length === 'number' && minMax.length >= 4) {
+                const p0 = applyTransform(ctm, minMax[0], minMax[1]);
+                const p1 = applyTransform(ctm, minMax[2], minMax[1]);
+                const p2 = applyTransform(ctm, minMax[0], minMax[3]);
+                const p3 = applyTransform(ctm, minMax[2], minMax[3]);
+                const xs = [p0[0], p1[0], p2[0], p3[0]];
+                const ys = [p0[1], p1[1], p2[1], p3[1]];
+                vectorPrimitives.push({
+                  minX: Math.min(...xs),
+                  minY: Math.min(...ys),
+                  maxX: Math.max(...xs),
+                  maxY: Math.max(...ys),
+                  sourceKind: 'vector_region',
+                });
+              }
             }
           }
         }
-      }
 
-      const vectorClusters = clusterVectorPrimitives(vectorPrimitives, viewport.width, viewport.height);
-      const combinedDetected: DetectedRawBox[] = [...embeddedBoxes];
-      for (const vc of vectorClusters) {
-        if (!combinedDetected.some((eb) => boxesOverlapOrClose(eb, vc, 4))) {
-          combinedDetected.push(vc);
+        const vectorClusters = clusterVectorPrimitives(vectorPrimitives, viewport.width, viewport.height);
+        const combinedDetected: DetectedRawBox[] = [...embeddedBoxes];
+        for (const vc of vectorClusters) {
+          if (!combinedDetected.some((eb) => boxesOverlapOrClose(eb, vc, 4))) {
+            combinedDetected.push(vc);
+          }
         }
+
+        const classification = classifyPage({
+          pageNumber: pageNum,
+          text,
+          charCount: nonWhitespaceChars,
+          lines,
+          captions,
+          embeddedBoxes,
+          vectorClusters,
+          enableVisualDetection,
+        });
+
+        classifications[pageNum - 1] = classification;
+        pages[pageNum - 1] = {
+          pageNumber: pageNum,
+          pageWidth: viewport.width,
+          pageHeight: viewport.height,
+          text,
+          charCount: nonWhitespaceChars,
+          lines,
+          captions,
+          detectedBoxes: combinedDetected,
+          classification,
+        };
+
+        page.cleanup();
+      } catch (pageErr) {
+        console.warn(`[PDF] Non-fatal extraction skip on page ${pageNum}:`, pageErr);
+        const fallbackClassification: PageClassificationInfo = {
+          pageNumber: pageNum,
+          classification: 'text_only',
+          needsRender: false,
+          needsOcr: false,
+          needsVision: false,
+          embeddedImageCount: 0,
+          vectorClusterCount: 0,
+          hasFigureCaption: false,
+          hasTableCaption: false,
+          textCharCount: 0,
+          reason: 'Page text stream unavailable',
+        };
+        classifications[pageNum - 1] = fallbackClassification;
+        pages[pageNum - 1] = {
+          pageNumber: pageNum,
+          pageWidth: 612,
+          pageHeight: 792,
+          text: '',
+          charCount: 0,
+          lines: [],
+          captions: [],
+          detectedBoxes: [],
+          classification: fallbackClassification,
+        };
       }
-
-      const classification = classifyPage({
-        pageNumber: pageNum,
-        text,
-        charCount: nonWhitespaceChars,
-        lines,
-        captions,
-        embeddedBoxes,
-        vectorClusters,
-        enableVisualDetection,
-      });
-
-      classifications[pageNum - 1] = classification;
-      pages[pageNum - 1] = {
-        pageNumber: pageNum,
-        pageWidth: viewport.width,
-        pageHeight: viewport.height,
-        text,
-        charCount: nonWhitespaceChars,
-        lines,
-        captions,
-        detectedBoxes: combinedDetected,
-        classification,
-      };
-
-      page.cleanup();
       completedPages += 1;
     };
 

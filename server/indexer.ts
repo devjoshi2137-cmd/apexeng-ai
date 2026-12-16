@@ -176,10 +176,12 @@ function makePlaceholderAsset(region: ExtractedVisualRegion, docId: string, docN
 function computeStageStatuses(
   cp: DocumentCheckpoint,
   pCfg: PipelinePerformanceConfig,
-  currentStage: ProcessingStageName
+  currentStage: ProcessingStageName,
+  qdrantConnected = true
 ): DocumentStageStatuses {
   const errs = cp.stageErrors || {};
   const failedVisionCount = Object.keys(cp.visionFailed || {}).length;
+  const vectorsDisabled = !config.geminiApiKey || !qdrantConnected;
   return {
     pdfUploaded: 'completed',
     textExtracted: cp.extractionDone
@@ -200,7 +202,7 @@ function computeStageStatuses(
       ? 'completed'
       : errs.embeddingsGenerated
         ? 'failed'
-        : !config.geminiApiKey
+        : vectorsDisabled
           ? 'skipped'
           : currentStage === 'generating_embeddings'
             ? 'in_progress'
@@ -209,7 +211,7 @@ function computeStageStatuses(
       ? 'completed'
       : errs.qdrantIndexed
         ? 'failed'
-        : !config.geminiApiKey
+        : vectorsDisabled
           ? 'skipped'
           : currentStage === 'indexing_qdrant'
             ? 'in_progress'
@@ -261,7 +263,8 @@ function computeStageStatuses(
 function computePipelineStatus(
   status: DocumentStatus,
   cp: DocumentCheckpoint,
-  pCfg: PipelinePerformanceConfig
+  pCfg: PipelinePerformanceConfig,
+  qdrantConnected = true
 ): CanonicalDocumentStatus {
   if (status === 'failed' && !cp.textBm25Done && !cp.textQdrantDone) {
     return 'FAILED';
@@ -275,7 +278,7 @@ function computePipelineStatus(
   if (cp.textEmbeddingsDone && !cp.textQdrantDone) {
     return 'EMBEDDINGS_COMPLETE';
   }
-  if (cp.textBm25Done && !config.geminiApiKey) {
+  if (cp.textBm25Done && (!config.geminiApiKey || !qdrantConnected)) {
     return 'TEXT_INDEXED';
   }
   if (cp.textBm25Done) {
@@ -392,6 +395,7 @@ export async function processAndIndexDocument(
   }
 
   let currentStage: ProcessingStageName = 'uploaded';
+  let qdrantAvailable = true;
 
   const metrics: IndexingProgressMetrics = {
     jobId,
@@ -444,12 +448,12 @@ export async function processAndIndexDocument(
       jobId,
       processingMode: pCfg.processingMode,
       status,
-      pipelineStatus: computePipelineStatus(status, cp, pCfg),
+      pipelineStatus: computePipelineStatus(status, cp, pCfg, qdrantAvailable),
       progress: Math.max(0, Math.min(100, Math.round(progress))),
       statusMessage,
       textIndexed: metrics.textIndexed,
       bm25Indexed: metrics.bm25Indexed,
-      stageStatuses: computeStageStatuses(cp, pCfg, stage),
+      stageStatuses: computeStageStatuses(cp, pCfg, stage, qdrantAvailable),
       stageErrors: cp.stageErrors && Object.keys(cp.stageErrors).length > 0 ? { ...cp.stageErrors } : undefined,
       metrics: { ...metrics },
       ...extra,
@@ -581,7 +585,7 @@ export async function processAndIndexDocument(
         delete cp.stageErrors.bm25Indexed;
       }
       syncProgress(
-        'text_indexed',
+        'indexing_bm25',
         'indexing_bm25',
         28,
         `BM25 indexed ${textChunks.length} chunks (text search ready). Checking embeddings & vector store...`,
@@ -596,8 +600,12 @@ export async function processAndIndexDocument(
       );
     }
 
-    // Fast BM25-First Path when no Gemini key is configured: complete cleanly without "Embeddings Pending" errors!
-    if (textChunks.length > 0 && !config.geminiApiKey) {
+    // Check live Qdrant availability BEFORE calling Gemini Embeddings:
+    // If Gemini key is missing OR Qdrant is offline (e.g., Render without Qdrant Cloud), complete cleanly as BM25 Ready without burning embedding quota!
+    const qStatus = textChunks.length > 0 ? await qdrantStore.getStatus() : { connected: false };
+    qdrantAvailable = qStatus.connected;
+
+    if (textChunks.length > 0 && (!config.geminiApiKey || !qdrantAvailable)) {
       if (cp.stageErrors) {
         delete cp.stageErrors.embeddingsGenerated;
         delete cp.stageErrors.qdrantIndexed;
@@ -610,7 +618,9 @@ export async function processAndIndexDocument(
         'text_indexed',
         'completed',
         100,
-        `BM25 Indexed & Searchable (${textChunks.length} chunks across ${cp.pageCount} page(s) in ${totalSec}s).`,
+        !qdrantAvailable
+          ? `BM25 Indexed & Searchable (${textChunks.length} chunks across ${cp.pageCount} page(s) in ${totalSec}s). Vector storage skipped cleanly while Qdrant is offline.`
+          : `BM25 Indexed & Searchable (${textChunks.length} chunks across ${cp.pageCount} page(s) in ${totalSec}s).`,
         {
           textIndexed: false,
           bm25Indexed: true,

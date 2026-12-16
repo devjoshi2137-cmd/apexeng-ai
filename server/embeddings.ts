@@ -263,6 +263,29 @@ function validateVector(vec: unknown, expectedDim: number, contextLabel: string)
   return vec as number[];
 }
 
+function parseRetryDelayMs(err: unknown): number | null {
+  const msg = err instanceof Error ? err.message : String(err);
+  const mRetryIn = msg.match(/retry in\s+(\d+(?:\.\d+)?)s/i);
+  if (mRetryIn) {
+    return Math.min(65_000, Math.ceil(parseFloat(mRetryIn[1]) * 1000) + 1200);
+  }
+  const mJson = msg.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i);
+  if (mJson) {
+    return Math.min(65_000, Math.ceil(parseFloat(mJson[1]) * 1000) + 1200);
+  }
+  return null;
+}
+
+function summarizeEmbeddingError(model: string, err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/429|RESOURCE_EXHAUSTED|quota/i.test(msg)) {
+    const delay = parseRetryDelayMs(err);
+    const delaySec = delay ? Math.round(delay / 1000) : 20;
+    return `Gemini Free Tier embedding rate limit reached (${model}, 30k tokens/min). Partial progress checkpointed; retry in ~${delaySec}s.`;
+  }
+  return `Gemini embedding generation failed (${model}): ${msg}`;
+}
+
 async function embedBatchWithRetry(
   texts: string[],
   taskType: 'RETRIEVAL_DOCUMENT' | 'RETRIEVAL_QUERY',
@@ -299,8 +322,10 @@ async function embedBatchWithRetry(
     } catch (err) {
       lastErr = err;
       if (attempt < maxRetries && isRetryableError(err)) {
-        const backoff = Math.min(10000, 600 * Math.pow(2, attempt) + Math.floor(Math.random() * 250));
-        console.warn(`[Embeddings] Retryable error on attempt ${attempt + 1}, waiting ${backoff}ms:`, err);
+        const parsedDelay = parseRetryDelayMs(err);
+        const backoff =
+          parsedDelay ?? Math.min(20_000, 1000 * Math.pow(2, attempt) + Math.floor(Math.random() * 400));
+        console.warn(`[Embeddings] Rate-limit/retryable error on attempt ${attempt + 1}, waiting ${backoff}ms`);
         await sleep(backoff);
         continue;
       }
@@ -308,8 +333,7 @@ async function embedBatchWithRetry(
     }
   }
 
-  const msg = lastErr instanceof Error ? lastErr.message : String(lastErr);
-  throw new Error(`Gemini embedding generation failed (${model}): ${msg}`);
+  throw new Error(summarizeEmbeddingError(model, lastErr));
 }
 
 /**

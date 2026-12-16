@@ -107,12 +107,12 @@ function buildConfigSnapshot() {
     rerankTopN: parseIntEnv('RERANK_TOP_N', 6),
     enableReranker: parseBoolEnv('ENABLE_RERANKER', true),
 
-    // Upload & Embedding Batch Controls (32-64 chunks per batch)
+    // Upload & Embedding Batch Controls (Free-Tier 30k TPM friendly defaults)
     maxFileSizeBytes: parseIntEnv('MAX_FILE_SIZE_MB', 100) * 1024 * 1024,
-    embeddingBatchSize: parseIntEnv('EMBEDDING_BATCH_SIZE', 36),
-    embeddingConcurrency: Math.max(1, Math.min(4, parseIntEnv('EMBEDDING_CONCURRENCY', 2))),
-    embeddingDelayMs: parseIntEnv('EMBEDDING_DELAY_MS', 60),
-    embeddingMaxRetries: parseIntEnv('EMBEDDING_MAX_RETRIES', 3),
+    embeddingBatchSize: parseIntEnv('EMBEDDING_BATCH_SIZE', 18),
+    embeddingConcurrency: Math.max(1, Math.min(4, parseIntEnv('EMBEDDING_CONCURRENCY', 1))),
+    embeddingDelayMs: parseIntEnv('EMBEDDING_DELAY_MS', 250),
+    embeddingMaxRetries: parseIntEnv('EMBEDDING_MAX_RETRIES', 5),
   };
 }
 

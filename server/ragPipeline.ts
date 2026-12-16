@@ -1239,22 +1239,15 @@ STRICT GROUNDING & MULTIMODAL RULES:
     diagnostics.totalLatencyMs = Date.now() - totalStart;
     if (selectedCandidates.length > 0) {
       const groundedCitations = buildGroundedCitationsFromSelected();
-      const extractiveSummary = selectedCandidates
-        .slice(0, 4)
-        .map(
-          (c, i) =>
-            `[${i + 1}] **${c.chunk.docName} — Page ${c.chunk.pageNumber}** (${vectorCandidates.length > 0 ? 'Hybrid' : 'BM25'} score ${(c.vectorScore || c.bm25Score).toFixed(2)}):\n${c.chunk.text.slice(0, 420).trim()}${c.chunk.text.length > 420 ? '...' : ''}`
-        )
-        .join('\n\n');
+      const synth = buildExtractiveSummaryResponse();
       return {
         result: {
-          answer: `**Retrieved Source Evidence (Gemini Answer Synthesis Unavailable: ${msg})**\n\nRetrieval succeeded (${vectorCandidates.length > 0 ? 'BM25 + Qdrant Vector + RRF' : 'BM25 lexical search'}), returning **${selectedCandidates.length}** verified source passage(s):\n\n${extractiveSummary}`,
+          answer: synth.answer,
           informationFound: true,
-          visualLimitations: `Gemini generation failed (${msg}). Displaying retrieved PDF passages with exact page citations.`,
           citations: groundedCitations,
-          keyParameters: [],
-          confidenceScore: Math.min(0.65, Number((0.35 + selectedCandidates.length * 0.05).toFixed(2))),
-          suggestedFollowUps: [],
+          keyParameters: synth.keyParameters,
+          confidenceScore: Math.min(0.8, Number((0.45 + selectedCandidates.length * 0.05).toFixed(2))),
+          suggestedFollowUps: synth.followUps,
         },
         diagnostics,
         documentsUsed: targetDocs.map((d) => ({ id: d.id, name: d.name })),

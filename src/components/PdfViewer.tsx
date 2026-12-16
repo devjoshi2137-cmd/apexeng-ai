@@ -4,8 +4,10 @@ import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import {
   AlertCircle,
   ArrowLeft,
+  Check,
   ChevronLeft,
   ChevronRight,
+  Copy,
   Download,
   ExternalLink,
   FileText,
@@ -48,6 +50,8 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     width: 0,
     height: 0,
   });
+  const [currentPageText, setCurrentPageText] = useState<string>('');
+  const [copiedPageText, setCopiedPageText] = useState<boolean>(false);
 
   const [docAssets, setDocAssets] = useState<VisualAsset[]>([]);
   const [showAssetsStrip, setShowAssetsStrip] = useState<boolean>(false);
@@ -56,8 +60,10 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   >(highlightBox || null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const textLayerRef = useRef<HTMLDivElement | null>(null);
   const viewportContainerRef = useRef<HTMLDivElement | null>(null);
   const renderTaskRef = useRef<pdfjsLib.RenderTask | null>(null);
+  const textLayerTaskRef = useRef<pdfjsLib.TextLayer | null>(null);
 
   useEffect(() => {
     setActiveHighlight(highlightBox || null);
@@ -154,10 +160,16 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
 
     const renderPage = async () => {
       setRendering(true);
+      setCopiedPageText(false);
       try {
         if (renderTaskRef.current) {
           renderTaskRef.current.cancel();
         }
+        if (textLayerTaskRef.current) {
+          textLayerTaskRef.current.cancel();
+          textLayerTaskRef.current = null;
+        }
+
         const page = await pdfDoc.getPage(currentPage);
         if (cancelled) return;
 
@@ -187,6 +199,45 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         });
         renderTaskRef.current = task;
         await task.promise;
+        if (cancelled) return;
+
+        // Render transparent selectable text layer over canvas so users can highlight & Ctrl+C directly
+        try {
+          const textContent = await page.getTextContent();
+          if (cancelled) return;
+
+          const extractedLines: string[] = [];
+          let lineBuf = '';
+          for (const item of textContent.items) {
+            if ('str' in item) {
+              if (item.str) {
+                lineBuf += (lineBuf && !lineBuf.endsWith(' ') && !item.str.startsWith(' ') ? ' ' : '') + item.str;
+              }
+              if (item.hasEOL) {
+                extractedLines.push(lineBuf.trimEnd());
+                lineBuf = '';
+              }
+            }
+          }
+          if (lineBuf.trim()) extractedLines.push(lineBuf.trimEnd());
+          setCurrentPageText(extractedLines.join('\n').trim());
+
+          const textLayerEl = textLayerRef.current;
+          if (textLayerEl) {
+            textLayerEl.innerHTML = '';
+            textLayerEl.style.setProperty('--total-scale-factor', String(zoom));
+            const tl = new pdfjsLib.TextLayer({
+              textContentSource: textContent,
+              container: textLayerEl,
+              viewport,
+            });
+            textLayerTaskRef.current = tl;
+            await tl.render();
+          }
+        } catch {
+          // Keep canvas readable even if text layer fails on scanned pages
+        }
+
         page.cleanup();
       } catch (err: unknown) {
         const name = (err as { name?: string })?.name;
@@ -205,6 +256,9 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
       if (renderTaskRef.current) {
         renderTaskRef.current.cancel();
       }
+      if (textLayerTaskRef.current) {
+        textLayerTaskRef.current.cancel();
+      }
     };
   }, [pdfDoc, currentPage, zoom, hasAutoFitted]);
 
@@ -214,6 +268,29 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     setPageInput(String(clamped));
     if (viewportContainerRef.current) {
       viewportContainerRef.current.scrollTop = 0;
+    }
+  };
+
+  const handleCopyPageText = async () => {
+    const selectedText = window.getSelection()?.toString().trim();
+    const toCopy = selectedText || currentPageText;
+    if (!toCopy) return;
+    try {
+      await navigator.clipboard.writeText(toCopy);
+      setCopiedPageText(true);
+      setTimeout(() => setCopiedPageText(false), 1800);
+    } catch {
+      // Fallback textarea copy if clipboard permission restricted
+      const ta = document.createElement('textarea');
+      ta.value = toCopy;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      setCopiedPageText(true);
+      setTimeout(() => setCopiedPageText(false), 1800);
     }
   };
 
@@ -385,6 +462,29 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
             <Maximize2 className="w-3 h-3 text-cyan-400" />
             <span>Fit</span>
           </button>
+          <button
+            type="button"
+            onClick={() => void handleCopyPageText()}
+            disabled={loading || !currentPageText}
+            className={`px-2 py-1 rounded-lg text-[11px] flex items-center space-x-1 border transition-colors ${
+              copiedPageText
+                ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200 disabled:opacity-40'
+            }`}
+            title="Copy selected text or entire current page text"
+          >
+            {copiedPageText ? (
+              <>
+                <Check className="w-3 h-3 text-emerald-400" />
+                <span>Copied</span>
+              </>
+            ) : (
+              <>
+                <Copy className="w-3 h-3 text-cyan-400" />
+                <span className="hidden sm:inline">Copy Text</span>
+              </>
+            )}
+          </button>
         </div>
       </div>
 
@@ -460,8 +560,9 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         )}
 
         {!loading && !error && (
-          <div className="relative w-fit mx-auto shadow-2xl shadow-black/60 rounded-lg overflow-hidden border border-slate-800 bg-white">
+          <div className="relative w-fit mx-auto shadow-2xl shadow-black/60 rounded-lg overflow-hidden border border-slate-800 bg-white select-text">
             <canvas ref={canvasRef} className="block" />
+            <div ref={textLayerRef} className="textLayer" />
 
             {/* Bounding-Box Source Highlight Overlay */}
             {showHighlightOnCurrentPage && activeHighlight && (

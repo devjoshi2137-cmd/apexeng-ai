@@ -1,0 +1,945 @@
+import './server/env.js';
+import crypto from 'crypto';
+import express from 'express';
+import fs from 'fs';
+import multer from 'multer';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { createServer as createViteServer } from 'vite';
+import { bm25Index } from './server/bm25.js';
+import { config, reloadConfig } from './server/config.js';
+import { checkGeminiStatus } from './server/embeddings.js';
+import { cleanApiKey, getBackendEnvStatus, saveGeminiApiKeyToEnvLocal } from './server/env.js';
+import { GoogleGenAI } from '@google/genai';
+import {
+  processAndIndexDocument,
+  resolvePipelineConfig,
+  type IndexingMode,
+} from './server/indexer.js';
+import { jobManager } from './server/jobManager.js';
+import { renderSinglePageThumbnailOnDemand } from './server/pdfMultimodal.js';
+import { qdrantStore } from './server/qdrant.js';
+import { resolveRetrievalConfig, runHybridRAGQuery } from './server/ragPipeline.js';
+import { storage } from './server/storage.js';
+import type { EngineeringDoc, PipelinePerformanceConfig, RetrievalDiagnostics } from './server/types.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+// Initialize persistent storage and BM25 index on startup
+storage.init();
+bm25Index.init();
+
+const app = express();
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ limit: '10mb', extended: true }));
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: config.maxFileSizeBytes,
+    files: 10,
+  },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    const isPdfMime = file.mimetype === 'application/pdf' || file.mimetype === 'application/x-pdf';
+    if (ext !== '.pdf' && !isPdfMime) {
+      cb(new Error(`Unsupported file "${file.originalname}". Only PDF files (.pdf) are supported.`));
+      return;
+    }
+    cb(null, true);
+  },
+});
+
+let lastQueryDiagnostics: RetrievalDiagnostics | null = null;
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+// Save & validate GEMINI_API_KEY securely server-side into .env.local (never echoes key back)
+app.post('/api/config/gemini-key', async (req, res) => {
+  try {
+    const cleaned = cleanApiKey(typeof req.body?.apiKey === 'string' ? req.body.apiKey : '');
+    if (!cleaned) {
+      return res.status(400).json({
+        success: false,
+        status: 'KEY_MISSING',
+        error: 'A valid non-empty Gemini API key is required.',
+      });
+    }
+
+    // Validate the candidate key with a real API check BEFORE writing .env.local
+    const testClient = new GoogleGenAI({ apiKey: cleaned });
+    try {
+      await testClient.models.embedContent({
+        model: config.geminiEmbeddingModel,
+        contents: ['apexeng key check'],
+        config: {
+          taskType: 'RETRIEVAL_QUERY',
+          outputDimensionality: config.geminiEmbeddingDim,
+        },
+      });
+    } catch (probeErr) {
+      const msg = probeErr instanceof Error ? probeErr.message : String(probeErr);
+      const isAuthErr = /api[_\s]?key|api_key_invalid|invalid.*key|unauthorized|permission_denied|401|403/i.test(
+        msg
+      );
+      if (isAuthErr) {
+        return res.status(400).json({
+          success: false,
+          status: 'KEY_INVALID',
+          error: `Gemini API rejected this key: ${msg}`,
+        });
+      }
+      // If embedding model specifically failed with non-auth error (e.g., 404 model), verify auth via generateContent/list
+      try {
+        await testClient.models.list({ config: { pageSize: 1 } });
+      } catch (listErr) {
+        const lm = listErr instanceof Error ? listErr.message : String(listErr);
+        const listAuthErr = /api[_\s]?key|api_key_invalid|invalid.*key|unauthorized|permission_denied|401|403/i.test(
+          lm
+        );
+        if (listAuthErr) {
+          return res.status(400).json({
+            success: false,
+            status: 'KEY_INVALID',
+            error: `Gemini API rejected this key: ${lm}`,
+          });
+        }
+      }
+    }
+
+    saveGeminiApiKeyToEnvLocal(cleaned);
+    reloadConfig();
+    const gemini = await checkGeminiStatus(true);
+    return res.json({
+      success: true,
+      status: gemini.state,
+      gemini,
+      savedTo: getBackendEnvStatus().recommendedEnvFile,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to save Gemini API key';
+    return res.status(500).json({ success: false, error: msg });
+  }
+});
+
+// Detailed configuration status endpoint
+app.get('/api/config/status', async (req, res) => {
+  const forceProbe = req.query.probe === '1' || req.query.probe === 'true';
+  const [gemini, qdrant] = await Promise.all([
+    checkGeminiStatus(forceProbe),
+    qdrantStore.getStatus(),
+  ]);
+
+  res.json({
+    success: true,
+    port: config.port,
+    environment: config.nodeEnv,
+    env: getBackendEnvStatus(),
+    gemini,
+    qdrant,
+    configInstructions:
+      gemini.state === 'KEY_MISSING' || gemini.state === 'KEY_INVALID'
+        ? `Add GEMINI_API_KEY="YOUR_KEY" to ${gemini.configSources.recommendedEnvFile} (or .env) and click Resume.`
+        : undefined,
+    pipelineDefaults: resolvePipelineConfig(),
+    retrievalDefaults: resolveRetrievalConfig(),
+    storage: {
+      dataDir: config.dataDir,
+      writable: fs.existsSync(config.dataDir),
+    },
+  });
+});
+
+// Dedicated Safe Gemini Configuration & Live API Diagnostics Endpoint
+app.get('/api/diagnostics/gemini', async (_req, res) => {
+  reloadConfig();
+  const envStatus = getBackendEnvStatus();
+  const gemini = await checkGeminiStatus(true);
+
+  const keyState: 'KEY_DETECTED' | 'KEY_MISSING' = envStatus.geminiKeyNonEmpty
+    ? 'KEY_DETECTED'
+    : 'KEY_MISSING';
+
+  const status:
+    | 'KEY_MISSING'
+    | 'KEY_DETECTED'
+    | 'KEY_INVALID'
+    | 'API_UNAVAILABLE'
+    | 'CONNECTED' =
+    gemini.state === 'CONNECTED'
+      ? 'CONNECTED'
+      : gemini.state === 'KEY_MISSING'
+        ? 'KEY_MISSING'
+        : gemini.state === 'KEY_INVALID'
+          ? 'KEY_INVALID'
+          : gemini.authOk
+            ? 'API_UNAVAILABLE'
+            : 'API_UNAVAILABLE';
+
+  res.json({
+    success: true,
+    timestamp: new Date().toISOString(),
+    status,
+    detailedState: gemini.state,
+    keyState,
+    supportedStates: ['KEY_MISSING', 'KEY_DETECTED', 'KEY_INVALID', 'API_UNAVAILABLE', 'CONNECTED'],
+    geminiKeyExists: envStatus.geminiKeyPresent,
+    geminiKeyNonEmpty: envStatus.geminiKeyNonEmpty,
+    geminiKeySource: envStatus.geminiKeySource,
+    authSucceeded: gemini.authOk,
+    dotenvLoaded: envStatus.envLoadedCorrectly,
+    importOrderInitializedFirst: true,
+    projectRoot: envStatus.projectRoot,
+    backendWorkingDirectory: envStatus.cwd,
+    envFilesChecked: envStatus.envFilesChecked.map((f) => ({
+      label: f.label,
+      path: f.path,
+      exists: f.exists,
+      loaded: f.loaded,
+      hasGeminiKey: f.hasGeminiKey,
+      hasNonEmptyGeminiKey: f.hasNonEmptyGeminiKey,
+    })),
+    recommendedEnvFile: envStatus.recommendedEnvFile,
+    models: {
+      embedding: {
+        model: gemini.embeddingModelStatus.model,
+        dimensions: config.geminiEmbeddingDim,
+        supportedBySdk: true,
+        available: gemini.embeddingModelStatus.available,
+        verifiedDimensions: gemini.embeddingModelStatus.dimensions,
+        error: gemini.embeddingModelStatus.error,
+      },
+      vision: {
+        model: gemini.visionModelStatus.model,
+        supportedBySdk: true,
+        available: gemini.visionModelStatus.available,
+        error: gemini.visionModelStatus.error,
+      },
+      generation: {
+        model: gemini.generationModel,
+        supportedBySdk: true,
+      },
+    },
+    error: gemini.error,
+    actionRequired:
+      keyState === 'KEY_MISSING'
+        ? `Add GEMINI_API_KEY="YOUR_REAL_KEY" to ${envStatus.recommendedEnvFile} (or .env) and restart the server (or call this endpoint again).`
+        : status !== 'CONNECTED'
+          ? `Check error details: ${gemini.error || gemini.state}`
+          : undefined,
+  });
+});
+
+// Dedicated Safe Gemini, Environment, Qdrant & Pipeline Diagnostics Endpoint
+app.get('/api/diagnostics', async (_req, res) => {
+  reloadConfig();
+  const envStatus = getBackendEnvStatus();
+  const [gemini, qdrantStatus] = await Promise.all([
+    checkGeminiStatus(true),
+    qdrantStore.getStatus(),
+  ]);
+  const bm25Stats = bm25Index.getStats();
+  const docs = storage.getDocuments();
+
+  res.json({
+    success: true,
+    timestamp: new Date().toISOString(),
+    port: config.port,
+    environment: config.nodeEnv,
+    geminiKeyExists: envStatus.geminiKeyPresent,
+    geminiKeyNonEmpty: envStatus.geminiKeyNonEmpty,
+    geminiState: gemini.state,
+    geminiAuthSucceeded: gemini.authOk,
+    embeddingModelAvailable: gemini.embeddingModelStatus.available,
+    visionModelAvailable: gemini.visionModelStatus.available,
+    qdrantConnected: qdrantStatus.connected,
+    envLoadedCorrectly: envStatus.envLoadedCorrectly,
+    env: envStatus,
+    gemini,
+    qdrant: qdrantStatus,
+    bm25: bm25Stats,
+    documents: {
+      total: docs.length,
+      textIndexed: docs.filter((d) => d.bm25Indexed).length,
+      embeddingsPending: docs.filter((d) => d.bm25Indexed && !d.textIndexed).length,
+      embeddingsComplete: docs.filter((d) => d.textIndexed).length,
+      multimodalComplete: docs.filter((d) => d.multimodalStatus === 'completed').length,
+      failed: docs.filter((d) => d.status === 'failed').length,
+    },
+    storage: {
+      dataDir: config.dataDir,
+      writable: fs.existsSync(config.dataDir),
+    },
+  });
+});
+
+// Comprehensive Health & System Diagnostics
+app.get('/api/health', async (req, res) => {
+  const forceProbe = req.query.probe === '1' || req.query.probe === 'true';
+  const [gemini, qdrantStatus] = await Promise.all([
+    checkGeminiStatus(forceProbe),
+    qdrantStore.getStatus(),
+  ]);
+  const bm25Stats = bm25Index.getStats();
+  const docs = storage.getDocuments();
+  const chunks = storage.getChunks();
+  const visualAssets = storage.getVisualAssets();
+
+  const isHealthy = qdrantStatus.connected && gemini.state === 'CONNECTED';
+
+  const pendingJobs = docs
+    .filter((d) => d.status !== 'indexed' && d.status !== 'text_indexed')
+    .map((d) => {
+      const pendingStages: string[] = [];
+      if (!d.bm25Indexed) pendingStages.push('Text & BM25');
+      if (config.geminiApiKey && !d.textIndexed) pendingStages.push('Embeddings & Qdrant');
+      if (config.geminiApiKey && d.multimodalStatus !== 'completed' && d.multimodalStatus !== 'skipped') {
+        pendingStages.push('Multimodal Visuals');
+      }
+      return {
+        docId: d.id,
+        docName: d.name,
+        status: d.status,
+        pendingStages,
+        error: d.error,
+      };
+    })
+    .filter((j) => j.pendingStages.length > 0);
+
+  res.json({
+    success: true,
+    status: isHealthy ? 'healthy' : 'degraded',
+    port: config.port,
+    environment: config.nodeEnv,
+    timestamp: new Date().toISOString(),
+    gemini,
+    qdrant: qdrantStatus,
+    bm25: bm25Stats,
+    documents: {
+      total: docs.length,
+      indexed: docs.filter((d) => d.status === 'indexed').length,
+      textIndexed: docs.filter((d) => d.textIndexed).length,
+      bm25Indexed: docs.filter((d) => d.bm25Indexed).length,
+      embeddingsPending: docs.filter(
+        (d) =>
+          d.bm25Indexed &&
+          !d.textIndexed &&
+          (Boolean(d.stageErrors?.embeddingsGenerated) || Boolean(config.geminiApiKey))
+      ).length,
+      multimodalComplete: docs.filter((d) => d.multimodalStatus === 'completed').length,
+      processing: docs.filter((d) =>
+        [
+          'queued',
+          'extracting',
+          'chunking',
+          'indexing_bm25',
+          'embedding',
+          'indexing_qdrant',
+          'detecting_visuals',
+          'rendering_visuals',
+          'ocr_processing',
+          'vision_analyzing',
+          'verifying',
+        ].includes(d.status)
+      ).length,
+      ocrRequired: docs.filter((d) => d.status === 'ocr_required').length,
+      failed: docs.filter((d) => d.status === 'failed').length,
+      totalChunks: chunks.length,
+      totalVisualAssets: visualAssets.length,
+      totalVectors: qdrantStatus.pointsCount,
+    },
+    pendingJobs,
+    storage: {
+      dataDir: config.dataDir,
+      writable: fs.existsSync(config.dataDir),
+    },
+  });
+});
+
+// List documents
+app.get('/api/documents', (_req, res) => {
+  const docs = storage.getDocuments();
+  res.json({ success: true, documents: docs });
+});
+
+// Get single document metadata, chunk breakdown & visual assets
+app.get('/api/documents/:id', (req, res) => {
+  const doc = storage.getDocumentById(req.params.id);
+  if (!doc) {
+    return res.status(404).json({ success: false, error: 'Document not found' });
+  }
+  const chunks = storage.getChunks([doc.id]);
+  const visualAssets = storage.getVisualAssets([doc.id]);
+  res.json({
+    success: true,
+    document: doc,
+    chunksSummary: {
+      count: chunks.length,
+      totalTokens: chunks.reduce((acc, c) => acc + c.tokenCount, 0),
+      pagesCovered: Array.from(new Set(chunks.map((c) => c.pageNumber))).sort((a, b) => a - b),
+    },
+    visualAssets,
+  });
+});
+
+// List extracted visual assets
+app.get('/api/documents/:id/assets', (req, res) => {
+  const doc = storage.getDocumentById(req.params.id);
+  if (!doc) {
+    return res.status(404).json({ success: false, error: 'Document not found' });
+  }
+  const assets = storage.getVisualAssets([doc.id]);
+  res.json({
+    success: true,
+    docId: doc.id,
+    assets: assets.map((a) => ({
+      ...a,
+      imageUrl: `/api/assets/${encodeURIComponent(doc.id)}/${encodeURIComponent(a.fileName)}`,
+      thumbUrl: `/api/assets/${encodeURIComponent(doc.id)}/${encodeURIComponent(a.thumbFileName)}`,
+    })),
+  });
+});
+
+// Securely serve extracted PNG images & lazily render page thumbnails on demand for text-only pages
+app.get('/api/assets/:docId/:fileName', async (req, res) => {
+  const docId = path.basename(req.params.docId);
+  const fileName = path.basename(req.params.fileName);
+
+  if (!fileName.toLowerCase().endsWith('.png')) {
+    return res.status(400).json({ success: false, error: 'Invalid asset extension' });
+  }
+
+  const assetPath = storage.getAssetFilePath(docId, fileName);
+  if (fs.existsSync(assetPath)) {
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    return res.sendFile(assetPath);
+  }
+
+  // On-demand lazy thumbnail rendering for text-only pages that skipped pre-rendering
+  const thumbMatch = fileName.match(/^page-(\d+)-thumb\.png$/);
+  if (thumbMatch) {
+    const doc = storage.getDocumentById(docId);
+    if (doc) {
+      const pdfBuffer = storage.readPdfBuffer(doc.storedFileName);
+      if (pdfBuffer) {
+        try {
+          const pageNum = parseInt(thumbMatch[1], 10);
+          const buf = await renderSinglePageThumbnailOnDemand(pdfBuffer, docId, pageNum);
+          if (buf) {
+            res.setHeader('Content-Type', 'image/png');
+            res.setHeader('Cache-Control', 'public, max-age=3600');
+            return res.send(buf);
+          }
+        } catch (err) {
+          console.warn(`[Assets] On-demand thumbnail error (${docId} pg ${thumbMatch[1]}):`, err);
+        }
+      }
+    }
+  }
+
+  return res.status(404).json({ success: false, error: 'Visual asset not found' });
+});
+
+// Get indexing & processing status with full metrics
+app.get('/api/documents/:id/status', (req, res) => {
+  const doc = storage.getDocumentById(req.params.id);
+  if (!doc) {
+    return res.status(404).json({ success: false, error: 'Document not found' });
+  }
+  res.json({
+    success: true,
+    id: doc.id,
+    jobId: doc.jobId,
+    name: doc.name,
+    status: doc.status,
+    progress: doc.progress,
+    statusMessage: doc.statusMessage,
+    pageCount: doc.pageCount,
+    chunkCount: doc.chunkCount,
+    textChunkCount: doc.textChunkCount,
+    visualChunkCount: doc.visualChunkCount,
+    ocrChunkCount: doc.ocrChunkCount,
+    visualAssetCount: doc.visualAssetCount,
+    visionAnalyzedCount: doc.visionAnalyzedCount,
+    embeddedChunkCount: doc.embeddedChunkCount,
+    ocrRequired: doc.ocrRequired,
+    error: doc.error,
+    metrics: doc.metrics,
+    embeddingModel: doc.embeddingModel,
+    embeddingDimensions: doc.embeddingDimensions,
+  });
+});
+
+// Job queue endpoints (status, SSE live stream, cancel)
+app.get('/api/jobs', (_req, res) => {
+  res.json({ success: true, jobs: jobManager.listJobs() });
+});
+
+app.get('/api/jobs/:jobId', (req, res) => {
+  const job = jobManager.getJob(req.params.jobId);
+  if (!job) {
+    return res.status(404).json({ success: false, error: 'Job not found' });
+  }
+  const doc = storage.getDocumentById(job.docId);
+  res.json({ success: true, job, document: doc });
+});
+
+app.get('/api/jobs/:jobId/events', (req, res) => {
+  const jobId = req.params.jobId;
+  const job = jobManager.getJob(jobId);
+  if (!job) {
+    return res.status(404).json({ success: false, error: 'Job not found' });
+  }
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+
+  const initialDoc = storage.getDocumentById(job.docId);
+  res.write(`data: ${JSON.stringify({ job, document: initialDoc })}\n\n`);
+
+  const unsubscribe = jobManager.subscribe(jobId, (payload) => {
+    res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    if (
+      payload.job &&
+      (payload.job.state === 'completed' ||
+        payload.job.state === 'failed' ||
+        payload.job.state === 'cancelled')
+    ) {
+      unsubscribe();
+      res.end();
+    }
+  });
+
+  req.on('close', () => {
+    unsubscribe();
+  });
+});
+
+app.post('/api/jobs/:jobId/cancel', (req, res) => {
+  const cancelled = jobManager.cancelJob(req.params.jobId);
+  if (!cancelled) {
+    return res.status(404).json({ success: false, error: 'Job not found' });
+  }
+  res.json({ success: true, job: cancelled });
+});
+
+// Serve or download raw PDF file from persistent disk storage
+app.get('/api/documents/:id/file', (req, res) => {
+  const doc = storage.getDocumentById(req.params.id);
+  if (!doc) {
+    return res.status(404).json({ success: false, error: 'Document not found' });
+  }
+  const filePath = storage.getPdfFilePath(doc.storedFileName);
+  if (!fs.existsSync(filePath)) {
+    return res.status(404).json({ success: false, error: 'Stored PDF file is missing on disk' });
+  }
+
+  const isDownload = req.query.download === '1' || req.query.download === 'true';
+  const safeFileName = doc.name.replace(/["\r\n]/g, '_');
+
+  res.setHeader('Content-Type', doc.mimeType || 'application/pdf');
+  res.setHeader(
+    'Content-Disposition',
+    `${isDownload ? 'attachment' : 'inline'}; filename="${safeFileName}"`
+  );
+  res.sendFile(filePath);
+});
+
+// Upload one or multiple PDFs (non-blocking background job queue by default; ?sync=true for test callers)
+const handleUploadMiddleware = upload.fields([
+  { name: 'file', maxCount: 1 },
+  { name: 'files', maxCount: 10 },
+]);
+
+app.post('/api/documents/upload', (req, res) => {
+  handleUploadMiddleware(req, res, async (uploadErr) => {
+    if (uploadErr) {
+      return res.status(400).json({
+        success: false,
+        error: uploadErr.message || 'File upload validation failed',
+      });
+    }
+
+    try {
+      const filesMap = (req.files || {}) as Record<string, Express.Multer.File[]>;
+      const uploadedFiles = [...(filesMap.file || []), ...(filesMap.files || [])];
+
+      if (uploadedFiles.length === 0) {
+        return res.status(400).json({
+          success: false,
+          error: 'At least one PDF file is required (multipart field "file" or "files").',
+        });
+      }
+
+      const category =
+        typeof req.body?.category === 'string' && req.body.category.trim()
+          ? req.body.category.trim()
+          : 'Engineering Specifications';
+      const customSummary = typeof req.body?.summary === 'string' ? req.body.summary.trim() : '';
+      const waitForIndex = req.body?.sync === 'true' || req.query.sync === 'true';
+
+      let pipelineConfig: Partial<PipelinePerformanceConfig> | undefined;
+      if (typeof req.body?.pipelineConfig === 'string' && req.body.pipelineConfig.trim()) {
+        try {
+          pipelineConfig = JSON.parse(req.body.pipelineConfig) as Partial<PipelinePerformanceConfig>;
+        } catch {
+          // Ignore malformed optional config JSON
+        }
+      }
+
+      const modeRaw = req.body?.processingMode || pipelineConfig?.processingMode;
+      const processingMode =
+        modeRaw === 'fast' || modeRaw === 'balanced' || modeRaw === 'complete'
+          ? modeRaw
+          : config.defaultProcessingMode;
+      pipelineConfig = { ...pipelineConfig, processingMode };
+
+      const createdDocs: EngineeringDoc[] = [];
+      const jobIds: string[] = [];
+      const duplicates: Array<{ fileName: string; existingDocId: string; existingName: string }> = [];
+      const errors: Array<{ fileName: string; error: string }> = [];
+
+      for (const file of uploadedFiles) {
+        if (file.buffer.length < 8 || !file.buffer.subarray(0, 8).toString('latin1').includes('%PDF-')) {
+          errors.push({
+            fileName: file.originalname,
+            error: 'Invalid PDF file signature (%PDF- header missing).',
+          });
+          continue;
+        }
+
+        const sha256 = crypto.createHash('sha256').update(file.buffer).digest('hex');
+        const dup = storage.findDocumentBySha256(sha256);
+        if (dup) {
+          duplicates.push({
+            fileName: file.originalname,
+            existingDocId: dup.id,
+            existingName: dup.name,
+          });
+          continue;
+        }
+
+        const docId = `doc-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+        const storedFileName = `${docId}.pdf`;
+        storage.savePdfBuffer(storedFileName, file.buffer);
+
+        const newDoc: EngineeringDoc = {
+          id: docId,
+          name: file.originalname,
+          category,
+          uploadDate: new Date().toISOString().split('T')[0],
+          createdAt: new Date().toISOString(),
+          size: formatBytes(file.size),
+          sizeBytes: file.size,
+          pageCount: 0,
+          summary: customSummary || `Engineering PDF: ${file.originalname}`,
+          sha256,
+          mimeType: 'application/pdf',
+          storedFileName,
+          processingMode,
+          status: 'queued',
+          statusMessage: `PDF uploaded (${processingMode} mode). Queued for text-first extraction...`,
+          progress: 2,
+          textIndexed: false,
+          bm25Indexed: false,
+          multimodalStatus: 'pending',
+          chunkCount: 0,
+          textChunkCount: 0,
+          visualChunkCount: 0,
+          ocrChunkCount: 0,
+          visualAssetCount: 0,
+          visionAnalyzedCount: 0,
+          pageImagesGenerated: 0,
+          embeddedChunkCount: 0,
+          isScannedPdf: false,
+          ocrRequired: false,
+          ocrProcessed: false,
+        };
+
+        storage.upsertDocument(newDoc);
+
+        if (waitForIndex) {
+          const indexedDoc = await processAndIndexDocument(docId, file.buffer, {
+            pipelineConfig,
+          });
+          createdDocs.push(indexedDoc);
+        } else {
+          const job = jobManager.enqueue({ docId, mode: 'resume', pipelineConfig });
+          jobIds.push(job.jobId);
+          createdDocs.push(storage.getDocumentById(docId)!);
+        }
+      }
+
+      if (createdDocs.length === 0 && duplicates.length > 0 && errors.length === 0) {
+        return res.status(409).json({
+          success: false,
+          error: `Duplicate PDF detected: "${duplicates[0].fileName}" matches already uploaded document "${duplicates[0].existingName}".`,
+          duplicates,
+        });
+      }
+
+      if (createdDocs.length === 0 && errors.length > 0) {
+        return res.status(400).json({
+          success: false,
+          error: errors.map((e) => `${e.fileName}: ${e.error}`).join('; '),
+          errors,
+        });
+      }
+
+      return res.status(201).json({
+        success: true,
+        jobId: jobIds[0],
+        jobIds,
+        document: createdDocs[0],
+        documents: createdDocs,
+        duplicates,
+        errors,
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Failed to upload document';
+      return res.status(500).json({ success: false, error: msg });
+    }
+  });
+});
+
+// Reindex / Resume / Retry Failed Pages
+app.post('/api/documents/:id/reindex', async (req, res) => {
+  const doc = storage.getDocumentById(req.params.id);
+  if (!doc) {
+    return res.status(404).json({ success: false, error: 'Document not found' });
+  }
+
+  const pdfBuffer = storage.readPdfBuffer(doc.storedFileName);
+  if (!pdfBuffer) {
+    return res.status(404).json({ success: false, error: 'Original PDF file missing on disk' });
+  }
+
+  const requestedMode = req.body?.mode;
+  const allowedModes: IndexingMode[] = [
+    'resume',
+    'retry_failed_pages',
+    'retry_embeddings',
+    'retry_qdrant',
+    'retry_vision',
+    'full',
+  ];
+  const mode: IndexingMode = allowedModes.includes(requestedMode) ? requestedMode : 'resume';
+
+  const pipelineConfig: Partial<PipelinePerformanceConfig> = {
+    ...(req.body?.pipelineConfig || {}),
+    ...(req.body?.chunkSizeTokens ? { chunkSizeTokens: Number(req.body.chunkSizeTokens) } : {}),
+    ...(req.body?.chunkOverlapTokens
+      ? { chunkOverlapTokens: Number(req.body.chunkOverlapTokens) }
+      : {}),
+  };
+
+  // Reload .env / .env.local and validate Gemini credentials before resuming incomplete stages
+  reloadConfig();
+  const geminiStatus = mode !== 'retry_qdrant' ? await checkGeminiStatus(true) : undefined;
+
+  if (req.body?.sync === true) {
+    const updated = await processAndIndexDocument(doc.id, pdfBuffer, {
+      mode,
+      pipelineConfig,
+    });
+    return res.json({
+      success: updated.status === 'indexed' || updated.status === 'text_indexed',
+      document: updated,
+      geminiStatus,
+    });
+  }
+
+  const job = jobManager.enqueue({ docId: doc.id, mode, pipelineConfig });
+  return res.json({
+    success: true,
+    jobId: job.jobId,
+    message: `Indexing job started (${mode})`,
+    document: storage.getDocumentById(doc.id),
+    geminiStatus,
+  });
+});
+
+// Cancel active document indexing job
+app.post('/api/documents/:id/cancel', (req, res) => {
+  const doc = storage.getDocumentById(req.params.id);
+  if (!doc) {
+    return res.status(404).json({ success: false, error: 'Document not found' });
+  }
+  const job = jobManager.cancelByDocId(doc.id);
+  if (!job) {
+    return res.status(400).json({ success: false, error: 'No active job found for this document' });
+  }
+  res.json({ success: true, job, document: storage.getDocumentById(doc.id) });
+});
+
+// Delete document and clean up chunks, BM25 index, PDF file, extracted visual assets, checkpoints, and Qdrant vectors
+app.delete('/api/documents/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const existing = storage.getDocumentById(id);
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Document not found' });
+    }
+
+    jobManager.cancelByDocId(id);
+
+    let vectorCleanupWarning: string | undefined;
+    try {
+      await qdrantStore.deleteByDocId(id);
+    } catch (err) {
+      vectorCleanupWarning = err instanceof Error ? err.message : String(err);
+      console.warn(`[Delete] Vector cleanup warning for ${id}:`, vectorCleanupWarning);
+    }
+
+    bm25Index.removeDocument(id);
+    storage.deleteDocument(id);
+
+    res.json({
+      success: true,
+      message: `Document "${existing.name}" and its associated chunks & visual assets were deleted.`,
+      vectorCleanupWarning,
+    });
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : 'Failed to delete document';
+    res.status(500).json({ success: false, error: msg });
+  }
+});
+
+// BM25-only lexical search endpoint (works even when GEMINI_API_KEY is missing)
+app.post('/api/rag/bm25-search', (req, res) => {
+  const { query, selectedDocIds, topK, k1, b } = req.body || {};
+  if (!query || typeof query !== 'string' || !query.trim()) {
+    return res.status(400).json({ success: false, error: 'Query string is required.' });
+  }
+  const result = bm25Index.search(query.trim(), {
+    docIds: Array.isArray(selectedDocIds) ? selectedDocIds : undefined,
+    topK: typeof topK === 'number' ? topK : 10,
+    k1: typeof k1 === 'number' ? k1 : undefined,
+    b: typeof b === 'number' ? b : undefined,
+  });
+  res.json({
+    success: true,
+    ...result,
+  });
+});
+
+// Multimodal Hybrid RAG Query Endpoint
+app.post('/api/rag/query', async (req, res) => {
+  try {
+    const { prompt, selectedDocIds, queryMode, retrievalConfig } = req.body || {};
+    if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
+      return res.status(400).json({ success: false, error: 'A non-empty query prompt is required.' });
+    }
+
+    if (selectedDocIds !== undefined && !Array.isArray(selectedDocIds)) {
+      return res
+        .status(400)
+        .json({ success: false, error: 'selectedDocIds must be an array of document IDs.' });
+    }
+
+    const ragOutcome = await runHybridRAGQuery({
+      prompt: prompt.trim(),
+      selectedDocIds,
+      queryMode,
+      retrievalConfig,
+    });
+
+    lastQueryDiagnostics = ragOutcome.diagnostics;
+
+    res.json({
+      success: true,
+      result: ragOutcome.result,
+      diagnostics: ragOutcome.diagnostics,
+      documentsUsed: ragOutcome.documentsUsed,
+    });
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : 'Failed to process Hybrid RAG query';
+    console.error('[RAG Query Error]:', error);
+    res.status(500).json({ success: false, error: msg });
+  }
+});
+
+// Diagnostics & Configuration Inspection
+app.get('/api/rag/diagnostics', async (_req, res) => {
+  const qdrant = await qdrantStore.getStatus();
+  res.json({
+    success: true,
+    defaults: resolveRetrievalConfig(),
+    pipelineDefaults: resolvePipelineConfig(),
+    bm25: bm25Index.getStats(),
+    qdrant,
+    lastQuery: lastQueryDiagnostics,
+  });
+});
+
+async function startServer() {
+  try {
+    if (config.nodeEnv !== 'production') {
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distDir = path.resolve(__dirname, 'dist');
+      const indexHtml = path.join(distDir, 'index.html');
+      if (!fs.existsSync(indexHtml)) {
+        throw new Error(
+          `Production dist/index.html not found at ${indexHtml}. Run "npm run build" first.`
+        );
+      }
+      app.use(express.static(distDir));
+      app.get('*', (_req, res) => {
+        res.sendFile(indexHtml);
+      });
+    }
+
+    const server = app.listen(config.port, '0.0.0.0', () => {
+      console.log(
+        `ApexEng AI server listening on http://0.0.0.0:${config.port} (local: http://localhost:${config.port})`
+      );
+      console.log(
+        `[Config] Env: ${config.nodeEnv} | Env files loaded: ${
+          config.envFilesLoaded.length > 0 ? config.envFilesLoaded.join(', ') : 'none'
+        } | Gemini Key: ${config.geminiApiKey ? 'configured' : 'MISSING'} | Model: ${
+          config.geminiModel
+        } | Embedding: ${config.geminiEmbeddingModel} (${config.geminiEmbeddingDim}d) | Qdrant: ${
+          config.qdrantUrl
+        }/${config.qdrantCollection}`
+      );
+      // Run non-blocking startup diagnostics for Gemini API & Qdrant connection
+      void Promise.all([checkGeminiStatus(true), qdrantStore.getStatus()])
+        .then(([g, q]) => {
+          console.log(
+            `[Startup Probe] Gemini=${g.state} (embed=${g.embeddingModelStatus.available ? 'OK' : 'UNAVAILABLE'}, vision=${g.visionModelStatus.available ? 'OK' : 'UNAVAILABLE'}) | Qdrant=${q.connected ? `OK (${q.pointsCount} pts)` : `UNAVAILABLE (${q.error || 'offline'})`}`
+          );
+          if (g.state === 'KEY_MISSING') {
+            console.log(
+              `[Config Hint] Add GEMINI_API_KEY="YOUR_KEY" to ${config.recommendedEnvFile} and restart (or click Resume) to enable Gemini embeddings, Vision, and answers.`
+            );
+          }
+        })
+        .catch((probeErr) => {
+          console.warn('[Startup Probe Error]:', probeErr);
+        });
+    });
+
+    server.on('error', (err: NodeJS.ErrnoException) => {
+      console.error(`[Startup Error] Failed to bind port ${config.port}:`, err.message);
+      process.exit(1);
+    });
+  } catch (err) {
+    console.error('[Startup Fatal Error]:', err);
+    process.exit(1);
+  }
+}
+
+startServer();

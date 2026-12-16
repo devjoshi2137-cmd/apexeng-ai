@@ -1,0 +1,16 @@
+node_modules/
+build/
+dist/
+server.js
+data/
+coverage/
+qdrant_storage/
+.vite/
+.DS_Store
+Thumbs.db
+*.log
+*.pem
+*.key
+*.traineddata
+.env*
+!.env.example

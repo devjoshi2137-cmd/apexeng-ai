@@ -1,0 +1,6 @@
+{
+  "name": "ApexEng AI - Engineering Document Intelligence",
+  "description": "Advanced Hybrid RAG AI model for engineering documents, blueprints, and technical specifications.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

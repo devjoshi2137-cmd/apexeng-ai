@@ -67,13 +67,20 @@ function renderFormattedText(text: string): React.ReactNode {
     }
 
     const renderInline = (segment: string) => {
-      const parts = segment.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+      const parts = segment.split(/(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)/g);
       return parts.map((part, pIdx) => {
         if (part.startsWith('**') && part.endsWith('**')) {
           return (
             <strong key={pIdx} className="font-semibold text-white">
               {part.slice(2, -2)}
             </strong>
+          );
+        }
+        if (part.startsWith('*') && part.endsWith('*') && part.length > 2) {
+          return (
+            <em key={pIdx} className="italic text-slate-300">
+              {part.slice(1, -1)}
+            </em>
           );
         }
         if (part.startsWith('`') && part.endsWith('`')) {

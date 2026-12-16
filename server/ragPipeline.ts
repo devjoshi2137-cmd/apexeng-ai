@@ -94,6 +94,164 @@ function analyzeQueryIntent(query: string): {
   };
 }
 
+const GENERIC_QUERY_WORDS = new Set([
+  'detailed',
+  'detail',
+  'details',
+  'theory',
+  'explain',
+  'explanation',
+  'overview',
+  'summary',
+  'summarize',
+  'describe',
+  'complete',
+  'full',
+  'concept',
+  'concepts',
+  'note',
+  'notes',
+  'question',
+  'answer',
+  'please',
+  'tell',
+  'what',
+  'which',
+  'where',
+  'when',
+  'how',
+  'why',
+  'does',
+  'from',
+  'about',
+  'with',
+  'into',
+  'using',
+  'between',
+  'given',
+  'pdf',
+  'document',
+  'topic',
+]);
+
+function isTocChunkText(text: string): boolean {
+  if (!text) return false;
+  // Detect both solid dot leaders (".... 274") and spaced dot leaders (". . . . . 274")
+  const solidDotLeaders = (text.match(/\.{4,}\s*\d*/g) || []).length;
+  const spacedDotLeaders = (text.match(/(?:\.\s+){4,}\.?\s*\d*/g) || []).length;
+  const totalDotLeaders = solidDotLeaders + spacedDotLeaders;
+  if (totalDotLeaders >= 2) return true;
+
+  // Detect Roman/page header "Contents" plus spaced/solid TOC rows
+  if (/^\s*[ivxlcdm]+\s*(?:\||contents)\b/i.test(text) && (totalDotLeaders >= 1 || /\bcontents\b/i.test(text))) {
+    return true;
+  }
+
+  // Detect dense chapter/section listing lines ending in page numbers (typical extracted TOC without dots)
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length >= 4) {
+    const tocLikeLines = lines.filter((l) =>
+      /^(?:\d+(?:\.\d+)+|[IVXLCDM]+)\s+[A-Za-z].{3,70}\s+\d{1,4}$/.test(l)
+    ).length;
+    if (tocLikeLines >= 3) return true;
+  }
+
+  // Single-line dense TOC concatenation (many "1.2.3 Title . . 45" segments)
+  const numberedEntries = (text.match(/\b\d+\.\d+(?:\.\d+)?\s+[A-Z][a-zA-Z\s-]{3,40}\s*(?:\.\s*){2,}\d+/g) || []).length;
+  if (numberedEntries >= 2) return true;
+
+  return false;
+}
+
+function extractQueryTopicSignals(query: string): {
+  sectionRefs: string[];
+  topicTerms: string[];
+  topicPhrase: string;
+} {
+  const sectionRefs = Array.from(new Set(query.match(/\b\d+(?:\.\d+)+\b/g) || []));
+  const cleaned = query
+    .replace(/\b\d+(?:\.\d+)+\b/g, ' ')
+    .replace(/['’]s\b/gi, '')
+    .toLowerCase()
+    .split(/[^a-z0-9-]+/)
+    .filter((w) => w.length >= 3 && !GENERIC_QUERY_WORDS.has(w));
+  const topicTerms = Array.from(new Set(cleaned));
+  const topicPhrase = cleaned.slice(0, 4).join(' ');
+  return { sectionRefs, topicTerms, topicPhrase };
+}
+
+function stripPdfRunningHeaders(text: string): string {
+  return text
+    .replace(/(?:^|\n)\s*\d{1,4}\s*\|\s*CHAPTER\s+\d+[^\n]*/gi, '\n')
+    .replace(/(?:^|\n)\s*\d{1,4}\s+CHAPTER\s+\d+\.\s+[A-Z0-9\s,&-]{4,60}(?=\n|$)/g, '\n')
+    .replace(/(?:^|\n)\s*CHAPTER\s+\d+\.\s+[A-Z0-9\s,&-]{4,60}\s+\d{1,4}(?=\n|$)/g, '\n');
+}
+
+function mergeOverlappingChunkTexts(baseText: string, nextText: string): string {
+  const a = stripPdfRunningHeaders(baseText).trim();
+  const b = stripPdfRunningHeaders(nextText).trim();
+  if (!a) return b;
+  if (!b) return a;
+
+  const normalize = (s: string) => s.replace(/\s+/g, ' ').trim();
+  const aNorm = normalize(a);
+  const bNorm = normalize(b);
+
+  // Anchor near the end of `aNorm` (skipping the last 25 chars in case a word/page-break split occurred at the boundary)
+  if (aNorm.length >= 120) {
+    for (const tailSkip of [25, 60, 100]) {
+      if (aNorm.length < tailSkip + 70) continue;
+      const anchor = aNorm.slice(aNorm.length - tailSkip - 70, aNorm.length - tailSkip);
+      const hitInB = bNorm.indexOf(anchor);
+      if (hitInB !== -1) {
+        const aPrefix = aNorm.slice(0, aNorm.length - tailSkip).trimEnd();
+        const bSuffix = bNorm.slice(hitInB + 70).trimStart();
+        if (!bSuffix) return aPrefix;
+        const needsSpace = /[a-z0-9,.;:!?)”"']$/i.test(aPrefix) && /^[a-z0-9(“"'[]/i.test(bSuffix) && !aNorm.endsWith(anchor);
+        // Check if tail of aPrefix and start of bSuffix joined inside a word (e.g. "para" + "dox") or need space
+        const aTailRaw = aNorm.slice(aNorm.length - tailSkip);
+        if (bSuffix.toLowerCase().startsWith(aTailRaw.toLowerCase())) {
+          return `${aPrefix}${bSuffix}`;
+        }
+        return needsSpace ? `${aPrefix} ${bSuffix}` : `${aPrefix}\n\n${bSuffix}`;
+      }
+    }
+  }
+
+  // Fallback exact suffix(a) === prefix(b) check
+  const maxOverlap = Math.min(aNorm.length, bNorm.length, 1400);
+  for (let len = maxOverlap; len >= 40; len -= 15) {
+    const prefix = bNorm.slice(0, len);
+    if (aNorm.endsWith(prefix)) {
+      const remainder = bNorm.slice(len).trim();
+      return remainder ? `${aNorm}\n\n${remainder}` : aNorm;
+    }
+  }
+
+  return `${a}\n\n${b}`;
+}
+
+function parseGeminiJsonSafely<T>(rawText: string): T {
+  const trimmed = (rawText || '').trim();
+  const stripped = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  try {
+    return JSON.parse(stripped) as T;
+  } catch {
+    const firstBrace = stripped.indexOf('{');
+    const lastBrace = stripped.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      return JSON.parse(stripped.slice(firstBrace, lastBrace + 1)) as T;
+    }
+    throw new Error('Model response did not contain valid JSON.');
+  }
+}
+
 export function fuseWithRRF(
   bm25Candidates: BM25Candidate[],
   vectorCandidates: VectorCandidate[],
@@ -104,6 +262,7 @@ export function fuseWithRRF(
     referencedPages?: number[];
     referencedFigures?: string[];
     needsVisualEvidence?: boolean;
+    boostedChunkScores?: Map<string, number>;
   }
 ): {
   fused: FusedCandidate[];
@@ -116,6 +275,9 @@ export function fuseWithRRF(
 
   const computeVisualBoost = (chunk: DocumentChunk): number => {
     let boost = 0;
+    if (params.boostedChunkScores?.has(chunk.id)) {
+      boost += params.boostedChunkScores.get(chunk.id)!;
+    }
     if (refPages.has(chunk.pageNumber)) {
       boost += 0.025;
     }
@@ -214,26 +376,39 @@ async function generateContentWithModelFallback(
   const candidates = [preferredModel, ...config.geminiFallbackModels.filter((m) => m !== preferredModel)];
   let lastErr: unknown;
 
-  for (const model of candidates) {
-    try {
-      const response = await ai.models.generateContent({
-        model,
-        contents: contents as never,
-        config: generationConfig,
-      });
-      return { text: response.text || '', modelUsed: model };
-    } catch (err) {
-      lastErr = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      const canFallback =
-        /404|not found|unsupported|does not exist|invalid model|429|RESOURCE_EXHAUSTED|503|quota/i.test(
-          msg
-        );
-      if (!canFallback) {
-        throw err;
+  for (let pass = 0; pass < 2; pass++) {
+    for (const model of candidates) {
+      try {
+        const response = await ai.models.generateContent({
+          model,
+          contents: contents as never,
+          config: generationConfig,
+        });
+        return { text: response.text || '', modelUsed: model };
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        const canFallback =
+          /404|not found|unsupported|does not exist|invalid model|429|RESOURCE_EXHAUSTED|503|quota/i.test(
+            msg
+          );
+        if (!canFallback) {
+          throw err;
+        }
+        console.warn(`[Gemini] Model "${model}" unavailable/throttled, trying next fallback:`, msg);
       }
-      console.warn(`[Gemini] Model "${model}" unavailable/throttled, trying next fallback:`, msg);
     }
+
+    const lastMsg = lastErr instanceof Error ? lastErr.message : String(lastErr);
+    if (pass === 0 && /429|RESOURCE_EXHAUSTED|503/i.test(lastMsg)) {
+      const retryMatch = lastMsg.match(/retry in\s*([\d.]+)s/i);
+      const waitMs = retryMatch
+        ? Math.min(6000, Math.max(1500, Math.ceil(parseFloat(retryMatch[1]) * 1000)))
+        : 2500;
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+      continue;
+    }
+    break;
   }
 
   const msg = lastErr instanceof Error ? lastErr.message : String(lastErr);
@@ -248,9 +423,9 @@ async function rerankCandidatesWithGemini(
   reranked: FusedCandidate[];
   modelUsed: string;
 }> {
-  const pool = candidates.slice(0, Math.min(12, Math.max(topN * 2, 8)));
-  if (pool.length === 0) {
-    return { reranked: [], modelUsed: config.geminiRerankModel };
+  const pool = candidates.slice(0, Math.min(10, Math.max(topN * 2, 6)));
+  if (pool.length <= 1) {
+    return { reranked: pool, modelUsed: config.geminiRerankModel };
   }
 
   const passagePayload = pool
@@ -258,12 +433,12 @@ async function rerankCandidatesWithGemini(
       (c, i) =>
         `[CANDIDATE ${i}] chunkId="${c.chunk.id}" doc="${c.chunk.docName}" page=${c.chunk.pageNumber} type="${c.chunk.contentType}"${
           c.chunk.figureNumber ? ` figure="${c.chunk.figureNumber}"` : ''
-        }\n${c.chunk.text.slice(0, 1000)}`
+        }\n${c.chunk.text.slice(0, 700)}`
     )
     .join('\n\n---\n\n');
 
   const prompt = `You are a precision technical reranker for a multimodal engineering document intelligence system.
-Score each candidate passage (text, diagram description, table, graph, or OCR text) from 0.00 to 1.00 based on how directly it answers or provides evidence for the user's query.
+Score each candidate passage (text, diagram description, table, graph, or OCR text) from 0.00 to 1.00 based on how directly it answers or provides deep explanatory evidence for the user's query. Penalize Table of Contents listings or bare cross-references vs actual detailed explanations.
 
 USER QUERY:
 ${query}
@@ -273,7 +448,13 @@ ${passagePayload}
 
 Return a JSON object containing scores for ALL ${pool.length} candidates.`;
 
-  const { text, modelUsed } = await generateContentWithModelFallback(config.geminiRerankModel, prompt, {
+  // Prefer lightweight fallback model first for fast scoring if rerankModel matches main generation model
+  const preferredRerankModel =
+    config.geminiRerankModel === config.geminiModel && config.geminiFallbackModels[0]
+      ? config.geminiFallbackModels[0]
+      : config.geminiRerankModel;
+
+  const { text, modelUsed } = await generateContentWithModelFallback(preferredRerankModel, prompt, {
     temperature: 0,
     responseMimeType: 'application/json',
     responseSchema: {
@@ -296,9 +477,9 @@ Return a JSON object containing scores for ALL ${pool.length} candidates.`;
     },
   });
 
-  const parsed = JSON.parse(text) as {
+  const parsed = parseGeminiJsonSafely<{
     rankings?: Array<{ chunkId: string; relevanceScore: number; rationale: string }>;
-  };
+  }>(text);
 
   if (!parsed.rankings || !Array.isArray(parsed.rankings)) {
     throw new Error('Reranker returned malformed JSON without rankings array.');
@@ -622,10 +803,13 @@ export async function runHybridRAGQuery(params: {
     );
   }
 
-  // Stage 5: Visual Asset & Explicit Page/Figure Retrieval Boost
+  // Stage 5: Visual Asset, Explicit Page/Figure & Section-Heading Boost
   const visStart = Date.now();
   const activeChunks = storage.getChunks(activeDocIds);
   const directVisualChunks: BM25Candidate[] = [];
+  const wantsToc = /\b(table of contents|contents|chapters|outline|syllabus|index)\b/i.test(params.prompt);
+  const topicSignals = extractQueryTopicSignals(params.prompt);
+
   if (qu.referencedPages.length > 0 || qu.referencedFigures.length > 0) {
     const refPagesSet = new Set(qu.referencedPages);
     const refFigsLower = qu.referencedFigures.map((f) => f.toLowerCase());
@@ -649,6 +833,64 @@ export async function runHybridRAGQuery(params: {
     });
   }
 
+  // Exact Section-Heading & Multi-Term Topic Boost (ensures "1.2 Brief History" or "Newton's law of viscosity" finds real body sections first)
+  const boostedChunkScores = new Map<string, number>();
+  if (
+    topicSignals.sectionRefs.length > 0 ||
+    topicSignals.topicPhrase.length >= 6 ||
+    topicSignals.topicTerms.length >= 2
+  ) {
+    const headingHits: Array<{ chunk: DocumentChunk; matchStrength: number }> = [];
+    const significantTerms = topicSignals.topicTerms.filter((t) => !['law', 'equation', 'formula'].includes(t));
+    for (const c of activeChunks) {
+      if (!wantsToc && isTocChunkText(c.text)) continue;
+      const lower = c.text.toLowerCase();
+      let strength = 0;
+      let hasSectionMatch = false;
+      for (const sec of topicSignals.sectionRefs) {
+        const secEsc = sec.replace(/\./g, '\\.');
+        if (new RegExp(`(?:^|\\s)${secEsc}\\s+[A-Za-z]`).test(c.text)) {
+          strength += 7;
+          hasSectionMatch = true;
+        }
+      }
+      if (topicSignals.topicPhrase.length >= 6 && lower.includes(topicSignals.topicPhrase)) {
+        strength += 5;
+      }
+      let matchedSigCount = 0;
+      for (const term of significantTerms) {
+        if (lower.includes(term)) {
+          matchedSigCount++;
+          strength += 2;
+        }
+      }
+      const hasAllSigTerms = significantTerms.length >= 2 && matchedSigCount === significantTerms.length;
+      if (hasAllSigTerms) {
+        strength += 4;
+      }
+      if (
+        (topicSignals.sectionRefs.length > 0 && hasSectionMatch) ||
+        (topicSignals.topicPhrase.length >= 6 && lower.includes(topicSignals.topicPhrase) && c.text.length >= 250) ||
+        (hasAllSigTerms && c.text.length >= 250)
+      ) {
+        headingHits.push({ chunk: c, matchStrength: strength });
+      }
+    }
+    headingHits.sort((a, b) => b.matchStrength - a.matchStrength || a.chunk.chunkIndex - b.chunk.chunkIndex);
+    headingHits.slice(0, 6).forEach((hit, i) => {
+      boostedChunkScores.set(hit.chunk.id, Math.max(0.02, 0.08 - i * 0.01));
+      const existingIdx = bm25Candidates.findIndex((b) => b.chunk.id === hit.chunk.id);
+      if (existingIdx === -1 && !directVisualChunks.some((d) => d.chunk.id === hit.chunk.id)) {
+        directVisualChunks.push({
+          chunk: hit.chunk,
+          score: hit.matchStrength * 5,
+          rank: i + 1,
+          matchedTerms: [],
+        });
+      }
+    });
+  }
+
   const allBm25WithRefs = [...bm25Candidates, ...directVisualChunks];
 
   // Stage 6: Reciprocal Rank Fusion
@@ -660,6 +902,7 @@ export async function runHybridRAGQuery(params: {
     referencedPages: qu.referencedPages,
     referencedFigures: qu.referencedFigures,
     needsVisualEvidence: qu.needsVisualEvidence,
+    boostedChunkScores,
   });
 
   diagnostics.stages.rrfFusion = {
@@ -726,17 +969,37 @@ export async function runHybridRAGQuery(params: {
     };
   }
 
-  // Demote Table-of-Contents dot-leader chunks when real explanatory sections exist
-  const wantsToc = /\b(table of contents|contents|chapters|outline|syllabus|index)\b/i.test(params.prompt);
+  // Exclude Table-of-Contents dot-leader/index chunks completely whenever real explanatory sections exist
   if (!wantsToc && rrfOutcome.fused.length > 1) {
-    const isTocText = (t: string) => {
-      const dotLeaders = (t.match(/\.{4,}\s*\d+/g) || []).length;
-      return dotLeaders >= 2 || (/^\s*[ivxlcdm]+\s*\|\s*contents\b/i.test(t) && dotLeaders >= 1);
-    };
-    const nonToc = rrfOutcome.fused.filter((c) => !isTocText(c.chunk.text));
-    const tocOnly = rrfOutcome.fused.filter((c) => isTocText(c.chunk.text));
-    if (nonToc.length > 0 && tocOnly.length > 0) {
-      rrfOutcome.fused = [...nonToc, ...tocOnly];
+    const nonToc = rrfOutcome.fused.filter((c) => !isTocChunkText(c.chunk.text));
+    if (nonToc.length > 0) {
+      rrfOutcome.fused = nonToc;
+    }
+  }
+
+  // Deduplicate heavily overlapping/near-identical text chunks from the same document before reranking
+  if (rrfOutcome.fused.length > 1) {
+    const deduped: FusedCandidate[] = [];
+    for (const cand of rrfOutcome.fused) {
+      const candWords = cand.chunk.text
+        .toLowerCase()
+        .replace(/\s+/g, ' ')
+        .trim();
+      const candSample = candWords.slice(0, 180);
+      const isNearDup = deduped.some((kept) => {
+        if (kept.chunk.docId !== cand.chunk.docId) return false;
+        const keptWords = kept.chunk.text.toLowerCase().replace(/\s+/g, ' ').trim();
+        if (candSample.length >= 60 && keptWords.includes(candSample)) return true;
+        const keptSample = keptWords.slice(0, 180);
+        if (keptSample.length >= 60 && candWords.includes(keptSample)) return true;
+        return false;
+      });
+      if (!isNearDup) {
+        deduped.push(cand);
+      }
+    }
+    if (deduped.length > 0) {
+      rrfOutcome.fused = deduped;
     }
   }
 
@@ -878,12 +1141,80 @@ export async function runHybridRAGQuery(params: {
 
   diagnostics.stages.visualRetrieval.pageImagesAttached = attachedImages.length;
 
+  // Build lookup of chunks by (docId -> sorted chunks) so we can expand multi-chunk / multi-page topic continuations cleanly
+  const docChunksSorted = new Map<string, DocumentChunk[]>();
+  for (const c of activeChunks) {
+    const arr = docChunksSorted.get(c.docId) || [];
+    arr.push(c);
+    docChunksSorted.set(c.docId, arr);
+  }
+  for (const arr of docChunksSorted.values()) {
+    arr.sort((a, b) => a.chunkIndex - b.chunkIndex);
+  }
+
+  // Expand each top selected chunk with up to 2 contiguous same-section chunks so multi-paragraph topics spanning page breaks (e.g. Page 65 -> Page 66) are retrieved in full
+  const getExpandedSectionText = (chunk: DocumentChunk, maxNextChunks = 2): { text: string; pageEnd: number } => {
+    if (chunk.contentType !== 'text') {
+      return { text: chunk.text, pageEnd: chunk.pageEnd };
+    }
+    const list = docChunksSorted.get(chunk.docId);
+    if (!list) return { text: chunk.text, pageEnd: chunk.pageEnd };
+
+    const pos = list.findIndex((x) => x.id === chunk.id);
+    if (pos === -1) return { text: chunk.text, pageEnd: chunk.pageEnd };
+
+    let combined = stripPdfRunningHeaders(chunk.text).trim();
+    let reachedPageEnd = Math.max(chunk.pageNumber, chunk.pageEnd);
+
+    // If the user explicitly queried a section number (e.g. "1.2"), start cleanly at that heading (dropping prior section's tail)
+    // and trim any later unrelated section like "1.3 Kinds of Fluids"
+    const queriedSection = topicSignals.sectionRefs[0];
+    if (queriedSection) {
+      const startSecRegex = new RegExp(`(?:^|\\n|\\s)(${queriedSection.replace(/\./g, '\\.')}\\s+[A-Z][A-Za-z])`);
+      const startMatch = combined.match(startSecRegex);
+      if (startMatch && typeof startMatch.index === 'number' && startMatch.index > 20) {
+        combined = combined.slice(startMatch.index).trim();
+      }
+    }
+    const nextSectionBoundaryRegex = queriedSection
+      ? new RegExp(
+          `(?:\\n|\\r\\n)\\s*(?!${queriedSection.replace(/\./g, '\\.')}\\b)\\d+\\.\\d+(?:\\.\\d+)?\\s+[A-Z][A-Za-z]`
+        )
+      : null;
+
+    for (let step = 1; step <= maxNextChunks; step++) {
+      const nextChunk = list[pos + step];
+      if (!nextChunk || nextChunk.contentType !== 'text') break;
+      if (nextChunk.pageNumber - reachedPageEnd > 2) break;
+      if (!wantsToc && isTocChunkText(nextChunk.text)) break;
+
+      let sliceText = nextChunk.text;
+      let hitNextSection = false;
+      if (nextSectionBoundaryRegex) {
+        const boundaryMatch = sliceText.match(nextSectionBoundaryRegex);
+        if (boundaryMatch && typeof boundaryMatch.index === 'number') {
+          sliceText = sliceText.slice(0, boundaryMatch.index).trim();
+          hitNextSection = true;
+        }
+      }
+
+      if (sliceText.length >= 40) {
+        combined = mergeOverlappingChunkTexts(combined, sliceText);
+        reachedPageEnd = Math.max(reachedPageEnd, nextChunk.pageEnd, nextChunk.pageNumber);
+      }
+      if (hitNextSection) break;
+    }
+
+    return { text: combined, pageEnd: reachedPageEnd };
+  };
+
   // Stage 8: Multimodal Answer Generation
   const corpusContext = selectedCandidates
     .map((c, idx) => {
+      const expanded = idx < 3 ? getExpandedSectionText(c.chunk, 2) : { text: c.chunk.text, pageEnd: c.chunk.pageEnd };
       const pageLabel =
-        c.chunk.pageEnd > c.chunk.pageNumber
-          ? `Pages ${c.chunk.pageNumber}-${c.chunk.pageEnd}`
+        expanded.pageEnd > c.chunk.pageNumber
+          ? `Pages ${c.chunk.pageNumber}-${expanded.pageEnd}`
           : `Page ${c.chunk.pageNumber}`;
       return `=== EVIDENCE [${idx + 1}] ===
 DOC_ID: ${c.chunk.docId}
@@ -895,31 +1226,31 @@ ${c.chunk.figureNumber ? `FIGURE_OR_TABLE: ${c.chunk.figureNumber}\n` : ''}${
         c.chunk.imageId ? `IMAGE_ID: ${c.chunk.imageId}\n` : ''
       }CHUNK_ID: ${c.chunk.id}
 CONTENT:
-${c.chunk.text}`;
+${expanded.text}`;
     })
     .join('\n\n');
 
   const systemInstruction = `You are ApexEng AI, a senior multimodal engineering document intelligence assistant.
 Query Mode: ${params.queryMode || 'Comprehensive Answer'}
 
-RESPONSE CLARITY & SEPARATION OF THEORY VS EQUATIONS:
-- Users want THEORY explained clearly AND separately from EQUATIONS so both are easy to read and understand.
-- Structure "answer" strictly around **Theory & Conceptual Explanation** in clean Markdown:
+RESPONSE CLARITY, DEPTH & SEPARATION OF THEORY VS EQUATIONS:
+- The user wants TRUE, THOROUGH, DETAILED THEORY retrieved directly from the uploaded PDFs — NOT just brief topic locations, teasers, or Table-of-Contents titles!
+- Structure "answer" strictly around **Detailed Theory & Conceptual Explanation** in clean Markdown:
   ## Theory & Direct Answer
-  (2-4 clear, plain-English sentences directly answering the user's question conceptually, with inline citations like (Page N). Do NOT clutter sentences with long raw formulas.)
+  (Provide a comprehensive, well-written, detailed explanation that fully teaches the topic from the retrieved EVIDENCE passages — including historical developments, key contributors/milestones, definitions, physical mechanisms, classifications, assumptions, boundary conditions, and practical significance whenever present in the PDF. Write multiple clear paragraphs for rich topics so nothing important from the evidence is omitted, citing exact pages cleanly like (Page 65) — do NOT wrap citations in literal asterisks like *(Page 65)*.)
 
-  ### Key Principles & Engineering Concepts
-  - Bullet points explaining the physical mechanism, assumptions, boundary conditions, material/fluid behavior, or design steps in simple engineering language.
-- Put ALL formulas/equations in the dedicated structured "equations" array (NOT buried inside theory paragraphs!):
+  ### Detailed Concepts & Key Principles
+  - Thorough, distinct bullet points expanding all important concepts, sub-topics, material/fluid behaviors, engineering rationale, or steps present in the PDF evidence without repeating identical sentences.
+- Put ALL formulas/equations in the dedicated structured "equations" array (NOT buried inside theory paragraphs! If the topic is historical/conceptual with no equations in the evidence, return "equations": []):
   - "name": concise equation name or number (e.g., "Fourier's Law of Heat Conduction" or "Equation (1.12)")
   - "formula": clean, readable standalone formula notation (clean up broken PDF glyph spacing into readable math like "q = -k * (dT/dx)" without altering any variables or constants)
   - "meaning": plain-English explanation of what the equation calculates and what each symbol/unit represents
   - "sourcePage": exact "Page N"
-- Extract important numerical specs, constants, limits, and terms into "keyParameters".
+- Extract important numerical specs, constants, limits, historical milestones, and key terms into "keyParameters".
 - Provide 2-3 useful, domain-specific "suggestedFollowUps".
 
 STRICT GROUNDING & MULTIMODAL RULES:
-1. Answer EXCLUSIVELY using the provided text EVIDENCE passages AND any attached diagram/page images. Never fabricate values, standards, figure numbers, or citations.
+1. Answer EXCLUSIVELY using the provided text EVIDENCE passages AND any attached diagram/page images. Never fabricate values, standards, dates, names, figure numbers, or citations.
 2. When explaining diagrams, flowcharts, circuits, graphs, or tables, describe component relationships, flow directions, inputs/outputs, and readable values clearly, and explicitly distinguish observed PDF evidence from engineering interpretation.
 3. If a diagram, label, or axis value is blurry or unreadable, state that limitation explicitly in "visualLimitations" and in the answer—never guess unreadable numbers.
 4. If the evidence does NOT contain the requested information, state clearly that it was not found in the uploaded documents, set "informationFound": false, and keep "confidenceScore" <= 0.25.
@@ -987,8 +1318,9 @@ STRICT GROUNDING & MULTIMODAL RULES:
     });
 
   const cleanPdfTextForDisplay = (raw: string): string =>
-    raw
+    stripPdfRunningHeaders(raw)
       .replace(/[\u20d0-\u20ff\u2500-\u257f\uf000-\uf8ff]+/g, ' ')
+      .replace(/([a-z])-\s+([a-z])/g, '$1$2')
       .replace(/-\s+/g, '')
       .replace(/\.{4,}/g, ' ')
       .replace(/\|/g, ' ')
@@ -996,23 +1328,32 @@ STRICT GROUNDING & MULTIMODAL RULES:
       .trim();
 
   const buildExtractiveSummaryResponse = (statusNote?: string) => {
-    const stopWords = new Set(['what', 'which', 'where', 'when', 'does', 'that', 'this', 'with', 'from', 'have', 'about', 'into', 'explain', 'define', 'describe']);
+    const stopWords = new Set(['what', 'which', 'where', 'when', 'does', 'that', 'this', 'with', 'from', 'have', 'about', 'into', 'explain', 'define', 'describe', 'detailed', 'theory']);
     const queryWords = params.prompt
       .toLowerCase()
       .split(/[^a-z0-9.+-]+/)
       .filter((w) => w.length >= 3 && !stopWords.has(w));
 
-    const isDefinitionQuery = /\b(what is|define|definition|meaning|explain|law|principle)\b/i.test(params.prompt);
+    const isDefinitionQuery = /\b(what is|define|definition|meaning|explain|law|principle|history|theory|overview)\b/i.test(params.prompt);
     const keyParameters: KeyParameter[] = [];
     const equations: ExtractedEquation[] = [];
     const seenParams = new Set<string>();
     const seenEquations = new Set<string>();
+    const seenFingerprints = new Set<string>();
     const sections: string[] = [];
-    let bestDirectCandidate: { sentence: string; page: number; score: number } | undefined;
+    const primaryTheoryParagraphs: string[] = [];
+    let primaryPageStart = selectedCandidates[0]?.chunk.pageNumber ?? 1;
+    let primaryPageEnd = selectedCandidates[0]?.chunk.pageEnd ?? primaryPageStart;
 
     for (let idx = 0; idx < Math.min(4, selectedCandidates.length); idx++) {
       const c = selectedCandidates[idx];
-      const cleanedText = cleanPdfTextForDisplay(c.chunk.text);
+      if (!wantsToc && isTocChunkText(c.chunk.text) && selectedCandidates.some((x) => !isTocChunkText(x.chunk.text))) {
+        continue;
+      }
+
+      // Expand the primary topic chunks so full multi-paragraph sections across page breaks are included
+      const expanded = idx === 0 ? getExpandedSectionText(c.chunk, 2) : { text: c.chunk.text, pageEnd: c.chunk.pageEnd };
+      const cleanedText = cleanPdfTextForDisplay(expanded.text);
 
       // Extract distinct formulas/equations cleanly so Theory stays clean & separate
       const rawSentences = cleanedText
@@ -1043,54 +1384,60 @@ STRICT GROUNDING & MULTIMODAL RULES:
         }
       }
 
-      // Filter & score purely explanatory Theory sentences (demoting raw formula expressions)
-      const theorySentences = rawSentences
-        .map((s, sIdx) => {
-          const low = s.toLowerCase();
-          let hits = 0;
-          for (const w of queryWords) {
-            if (low.includes(w)) hits += 2;
-          }
-          if (isDefinitionQuery && /\b(is defined|refers to|stating|states that|bears his name|relates|describes|proportional to|is the|is a)\b/i.test(low)) {
-            hits += 3;
-          }
-          const hasFormulaOp = /=/.test(s);
-          const nonAlphaRatio = (s.replace(/[A-Za-z0-9\s.,;:()\-']/g, '').length) / Math.max(1, s.length);
-          if (hasFormulaOp || nonAlphaRatio > 0.08) hits -= 5;
-          if (s.length >= 45 && s.length <= 260) hits += 1;
-          return { s, hits, sIdx, hasFormulaOp, nonAlphaRatio };
-        })
-        .sort((a, b) => b.hits - a.hits || a.sIdx - b.sIdx);
-
-      if (
-        theorySentences.length > 0 &&
-        (!bestDirectCandidate || theorySentences[0].hits > bestDirectCandidate.score)
-      ) {
-        bestDirectCandidate = {
-          sentence: theorySentences[0].s,
-          page: c.chunk.pageNumber,
-          score: theorySentences[0].hits,
-        };
+      // Deduplicate repeated/overlapping sentences across chunks
+      const nonFormulaSentences: string[] = [];
+      for (const s of rawSentences) {
+        const fp = s.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 64);
+        if (!fp || seenFingerprints.has(fp)) continue;
+        const hasFormulaOp = /=/.test(s);
+        const nonAlphaRatio = (s.replace(/[A-Za-z0-9\s.,;:()\-'"/?]/g, '').length) / Math.max(1, s.length);
+        if (hasFormulaOp && nonAlphaRatio > 0.08) continue;
+        seenFingerprints.add(fp);
+        nonFormulaSentences.push(s);
       }
 
-      const cleanTheoryOnly = theorySentences.filter((t) => !t.hasFormulaOp && t.nonAlphaRatio <= 0.08);
-      const chosenForTheory = cleanTheoryOnly.length > 0 ? cleanTheoryOnly : theorySentences;
+      if (idx === 0) {
+        primaryPageStart = c.chunk.pageNumber;
+        primaryPageEnd = Math.max(c.chunk.pageNumber, expanded.pageEnd);
+        // Preserve full, natural reading flow for the primary retrieved section (up to ~1800 chars)
+        let acc = '';
+        for (const s of nonFormulaSentences) {
+          if (acc.length + s.length > 1800) break;
+          acc = acc ? `${acc} ${s}` : s;
+          if (acc.length >= 550) {
+            primaryTheoryParagraphs.push(acc);
+            acc = '';
+          }
+        }
+        if (acc) primaryTheoryParagraphs.push(acc);
+      } else if (nonFormulaSentences.length > 0) {
+        const rankedAdditional = nonFormulaSentences
+          .map((s, sIdx) => {
+            const low = s.toLowerCase();
+            let hits = 0;
+            for (const w of queryWords) {
+              if (low.includes(w)) hits += 2;
+            }
+            if (isDefinitionQuery && /\b(is defined|refers to|stating|states that|bears his name|relates|describes|proportional to|progress|developed|contributed|principle)\b/i.test(low)) {
+              hits += 2;
+            }
+            return { s, hits, sIdx };
+          })
+          .sort((a, b) => b.hits - a.hits || a.sIdx - b.sIdx)
+          .slice(0, 4)
+          .sort((a, b) => a.sIdx - b.sIdx)
+          .map((x) => x.s)
+          .join(' ');
 
-      const bestExcerpt =
-        chosenForTheory.length > 0
-          ? chosenForTheory
-              .slice(0, 2)
-              .sort((a, b) => a.sIdx - b.sIdx)
-              .map((x) => x.s)
-              .join(' ')
-          : cleanedText.slice(0, 320);
-
-      const clipped =
-        bestExcerpt.length > 380 ? `${bestExcerpt.slice(0, 380).trim()}...` : bestExcerpt;
-      const figTag = c.chunk.figureNumber ? ` · ${c.chunk.figureNumber}` : '';
-      sections.push(
-        `- **Page ${c.chunk.pageNumber}${figTag} (${c.chunk.docName})**: ${clipped}`
-      );
+        const figTag = c.chunk.figureNumber ? ` · ${c.chunk.figureNumber}` : '';
+        const clipped =
+          rankedAdditional.length > 700 ? `${rankedAdditional.slice(0, 700).trim()}...` : rankedAdditional;
+        if (clipped.length >= 40) {
+          sections.push(
+            `- **Page ${c.chunk.pageNumber}${figTag} (${c.chunk.docName})**: ${clipped}`
+          );
+        }
+      }
 
       // Extract equation references or named technical parameters present in the chunk
       const eqMatch = cleanedText.match(/\bEquation\s+\(?(\d+\.\d+)\)?|\((\d+\.\d+)\)/i);
@@ -1116,19 +1463,26 @@ STRICT GROUNDING & MULTIMODAL RULES:
       }
     }
 
-    const topPage = bestDirectCandidate?.page ?? selectedCandidates[0]?.chunk.pageNumber ?? 1;
+    const topPage = primaryPageStart;
+    const topPageSpan = primaryPageEnd > primaryPageStart ? `Pages ${primaryPageStart}-${primaryPageEnd}` : `Page ${primaryPageStart}`;
     const topDoc = selectedCandidates[0]?.chunk.docName ?? 'selected PDF';
     const followUps: string[] = [
-      `Summarize equations and assumptions on Page ${topPage} of ${topDoc}`,
-      `Explain practical engineering applications of ${queryWords.slice(0, 3).join(' ') || params.prompt}`,
+      `Summarize key equations and assumptions related to ${topPageSpan} of ${topDoc}`,
+      `Explain the next section following ${topPageSpan} in ${topDoc}`,
     ];
 
-    const headerSummary = bestDirectCandidate
-      ? `${bestDirectCandidate.sentence} *(Page ${bestDirectCandidate.page})*`
-      : `Found **${selectedCandidates.length}** relevant section(s) in **${topDoc}** starting on Page ${topPage}.`;
+    const primaryBody =
+      primaryTheoryParagraphs.length > 0
+        ? `${primaryTheoryParagraphs.join('\n\n')} (${topPageSpan})`
+        : `Found **${selectedCandidates.length}** relevant section(s) in **${topDoc}** (${topPageSpan}).`;
+
+    const detailsBlock =
+      sections.length > 0
+        ? `\n\n### Supporting Details from Additional Pages (${topDoc})\n${sections.join('\n')}`
+        : '';
 
     return {
-      answer: `## Theory & Direct Answer\n${headerSummary}\n\n### Conceptual Details (${topDoc})\n${sections.join('\n')}${
+      answer: `## Theory & Direct Answer\n${primaryBody}${detailsBlock}${
         statusNote ? `\n\n_${statusNote}_` : ''
       }`,
       equations,
@@ -1249,7 +1603,7 @@ STRICT GROUNDING & MULTIMODAL RULES:
       },
     };
 
-    const rawParsed = JSON.parse(genRes.text) as Partial<RAGResponse>;
+    const rawParsed = parseGeminiJsonSafely<Partial<RAGResponse>>(genRes.text);
     const chunkById = new Map(selectedCandidates.map((c) => [c.chunk.id, c]));
     const docByName = new Map(targetDocs.map((d) => [d.name, d]));
 

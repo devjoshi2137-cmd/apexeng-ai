@@ -1,0 +1,436 @@
+import { GoogleGenAI } from '@google/genai';
+import { config, reloadConfig } from './config.js';
+import { getBackendEnvStatus } from './env.js';
+
+let clientInstance: GoogleGenAI | null = null;
+let clientApiKey: string = '';
+
+export type GeminiConnectionState =
+  | 'KEY_MISSING'
+  | 'KEY_INVALID'
+  | 'API_UNAVAILABLE'
+  | 'MODEL_UNAVAILABLE'
+  | 'CONNECTED';
+
+export interface GeminiStatusReport {
+  state: GeminiConnectionState;
+  configured: boolean;
+  keyPresent: boolean;
+  keyNonEmpty: boolean;
+  authOk: boolean;
+  configSources: {
+    projectRoot: string;
+    cwd: string;
+    envLoadedCorrectly: boolean;
+    envFilesChecked: string[];
+    keySource: 'process_env' | '.env.local' | '.env' | 'missing';
+    recommendedEnvFile: string;
+  };
+  generationModel: string;
+  visionModel: string;
+  rerankModel: string;
+  embeddingModel: string;
+  embeddingDimensions: number;
+  embeddingModelStatus: {
+    model: string;
+    available: boolean;
+    dimensions?: number;
+    error?: string;
+  };
+  visionModelStatus: {
+    model: string;
+    available: boolean;
+    error?: string;
+  };
+  checkedAt: string;
+  error?: string;
+}
+
+let cachedGeminiStatus: { report: GeminiStatusReport; expiresAt: number; keyUsed: string } | null =
+  null;
+
+export function getGeminiClient(): GoogleGenAI {
+  const apiKey = config.geminiApiKey;
+  if (!apiKey) {
+    clientInstance = null;
+    clientApiKey = '';
+    throw new Error(
+      `GEMINI_API_KEY is not configured on the server. Add GEMINI_API_KEY="..." to ${config.recommendedEnvFile} (or .env) and restart the server to enable embeddings, Vision analysis, and Gemini answer generation.`
+    );
+  }
+  if (!clientInstance || clientApiKey !== apiKey) {
+    clientInstance = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'apexeng-ai-hybrid-rag',
+        },
+      },
+    });
+    clientApiKey = apiKey;
+  }
+  return clientInstance;
+}
+
+export async function checkGeminiStatus(forceProbe = false): Promise<GeminiStatusReport> {
+  if (forceProbe) {
+    reloadConfig();
+  }
+  const envStatus = getBackendEnvStatus();
+
+  const baseReport = {
+    configured: Boolean(config.geminiApiKey),
+    keyPresent: envStatus.geminiKeyPresent,
+    keyNonEmpty: envStatus.geminiKeyNonEmpty,
+    configSources: {
+      projectRoot: envStatus.projectRoot,
+      cwd: envStatus.cwd,
+      envLoadedCorrectly: envStatus.envLoadedCorrectly,
+      envFilesChecked: envStatus.envFilesLoaded,
+      keySource: envStatus.geminiKeySource,
+      recommendedEnvFile: envStatus.recommendedEnvFile,
+    },
+    generationModel: config.geminiModel,
+    visionModel: config.geminiVisionModel,
+    rerankModel: config.geminiRerankModel,
+    embeddingModel: config.geminiEmbeddingModel,
+    embeddingDimensions: config.geminiEmbeddingDim,
+    checkedAt: new Date().toISOString(),
+  };
+
+  if (!config.geminiApiKey) {
+    const missingMsg = `GEMINI_API_KEY is not set in process.env, .env, or .env.local (checked ${envStatus.projectRoot}). Configure it in ${envStatus.recommendedEnvFile} and restart the server.`;
+    return {
+      ...baseReport,
+      authOk: false,
+      state: 'KEY_MISSING',
+      embeddingModelStatus: {
+        model: config.geminiEmbeddingModel,
+        available: false,
+        error: missingMsg,
+      },
+      visionModelStatus: {
+        model: config.geminiVisionModel,
+        available: false,
+        error: missingMsg,
+      },
+      error: missingMsg,
+    };
+  }
+
+  if (
+    !forceProbe &&
+    cachedGeminiStatus &&
+    cachedGeminiStatus.keyUsed === config.geminiApiKey &&
+    Date.now() < cachedGeminiStatus.expiresAt
+  ) {
+    return cachedGeminiStatus.report;
+  }
+
+  const ai = getGeminiClient();
+  let embeddingAvailable = false;
+  let embeddingDimensions: number | undefined;
+  let embeddingError: string | undefined;
+  let visionAvailable = false;
+  let visionError: string | undefined;
+
+  // 1. Validate embedding model with a real API embedContent call
+  try {
+    const probe = await ai.models.embedContent({
+      model: config.geminiEmbeddingModel,
+      contents: ['apexeng health probe'],
+      config: {
+        taskType: 'RETRIEVAL_QUERY',
+        outputDimensionality: config.geminiEmbeddingDim,
+      },
+    });
+    const vec = probe.embeddings?.[0]?.values;
+    if (Array.isArray(vec) && vec.length === config.geminiEmbeddingDim) {
+      embeddingAvailable = true;
+      embeddingDimensions = vec.length;
+    } else {
+      embeddingError = `Embedding model "${config.geminiEmbeddingModel}" returned unexpected dimension (${vec?.length ?? 0} vs ${config.geminiEmbeddingDim}).`;
+    }
+  } catch (err) {
+    embeddingError = err instanceof Error ? err.message : String(err);
+  }
+
+  // 2. Validate selected Vision / Generation model with a real API request
+  try {
+    await ai.models.generateContent({
+      model: config.geminiVisionModel,
+      contents: 'Respond with OK.',
+      config: { maxOutputTokens: 4, temperature: 0 },
+    });
+    visionAvailable = true;
+  } catch (genErr) {
+    try {
+      await ai.models.get({ model: config.geminiVisionModel });
+      visionAvailable = true;
+    } catch {
+      visionError = genErr instanceof Error ? genErr.message : String(genErr);
+    }
+  }
+
+  const combinedErr = [embeddingError, visionError].filter(Boolean).join(' | ');
+  const isAuthErr = /api[_\s]?key|api_key_invalid|invalid.*key|unauthorized|permission_denied|401|403/i.test(
+    combinedErr
+  );
+  const isModelErr = /not found|404|unsupported|model.*not.*found|not_found|unexpected dimension/i.test(
+    combinedErr
+  );
+
+  // If auth wasn't rejected explicitly and at least one probe succeeded, auth is OK
+  let authOk = (embeddingAvailable || visionAvailable) && !isAuthErr;
+  if (!authOk && !isAuthErr) {
+    // Disambiguate API unreachable vs invalid key via lightweight models.list check
+    try {
+      await ai.models.list({ config: { pageSize: 1 } });
+      authOk = true;
+    } catch (listErr) {
+      const lm = listErr instanceof Error ? listErr.message : String(listErr);
+      if (/api[_\s]?key|api_key_invalid|invalid.*key|unauthorized|permission_denied|401|403/i.test(lm)) {
+        authOk = false;
+      }
+    }
+  }
+
+  const state: GeminiConnectionState =
+    embeddingAvailable && visionAvailable
+      ? 'CONNECTED'
+      : isAuthErr || (!authOk && !isModelErr && combinedErr.includes('key'))
+        ? 'KEY_INVALID'
+        : isModelErr || authOk
+          ? 'MODEL_UNAVAILABLE'
+          : 'API_UNAVAILABLE';
+
+  const report: GeminiStatusReport = {
+    ...baseReport,
+    authOk,
+    state,
+    embeddingModelStatus: {
+      model: config.geminiEmbeddingModel,
+      available: embeddingAvailable,
+      dimensions: embeddingDimensions,
+      error: embeddingError,
+    },
+    visionModelStatus: {
+      model: config.geminiVisionModel,
+      available: visionAvailable,
+      error: visionError,
+    },
+    error: combinedErr || undefined,
+  };
+
+  cachedGeminiStatus = {
+    report,
+    keyUsed: config.geminiApiKey,
+    expiresAt: Date.now() + (state === 'CONNECTED' ? 45_000 : 12_000),
+  };
+  return report;
+}
+
+export interface EmbeddingResult {
+  vectors: number[][];
+  model: string;
+  dimensions: number;
+  batchCount: number;
+}
+
+function isRetryableError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /429|rate|quota|503|502|500|timeout|ECONNRESET|ETIMEDOUT|temporarily unavailable/i.test(msg);
+}
+
+async function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function validateVector(vec: unknown, expectedDim: number, contextLabel: string): number[] {
+  if (!Array.isArray(vec) || vec.length === 0) {
+    throw new Error(`Invalid embedding response (${contextLabel}): vector is empty or missing.`);
+  }
+  if (expectedDim > 0 && vec.length !== expectedDim) {
+    throw new Error(
+      `Embedding dimension mismatch (${contextLabel}): expected ${expectedDim}, got ${vec.length}. Check GEMINI_EMBEDDING_DIM and Qdrant collection dimensions.`
+    );
+  }
+  for (let i = 0; i < vec.length; i++) {
+    if (typeof vec[i] !== 'number' || !Number.isFinite(vec[i])) {
+      throw new Error(`Invalid embedding vector value at index ${i} (${contextLabel}).`);
+    }
+  }
+  return vec as number[];
+}
+
+async function embedBatchWithRetry(
+  texts: string[],
+  taskType: 'RETRIEVAL_DOCUMENT' | 'RETRIEVAL_QUERY',
+  title?: string,
+  maxRetries = config.embeddingMaxRetries
+): Promise<number[][]> {
+  const ai = getGeminiClient();
+  const model = config.geminiEmbeddingModel;
+  const outputDimensionality = config.geminiEmbeddingDim;
+
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const response = await ai.models.embedContent({
+        model,
+        contents: texts,
+        config: {
+          taskType,
+          outputDimensionality,
+          ...(taskType === 'RETRIEVAL_DOCUMENT' && title ? { title } : {}),
+        },
+      });
+
+      const embeddings = response.embeddings;
+      if (!Array.isArray(embeddings) || embeddings.length !== texts.length) {
+        throw new Error(
+          `Embedding API returned ${embeddings?.length ?? 0} vectors for ${texts.length} input texts using model "${model}".`
+        );
+      }
+
+      return embeddings.map((emb, idx) =>
+        validateVector(emb?.values, outputDimensionality, `${model} item ${idx}`)
+      );
+    } catch (err) {
+      lastErr = err;
+      if (attempt < maxRetries && isRetryableError(err)) {
+        const backoff = Math.min(10000, 600 * Math.pow(2, attempt) + Math.floor(Math.random() * 250));
+        console.warn(`[Embeddings] Retryable error on attempt ${attempt + 1}, waiting ${backoff}ms:`, err);
+        await sleep(backoff);
+        continue;
+      }
+      break;
+    }
+  }
+
+  const msg = lastErr instanceof Error ? lastErr.message : String(lastErr);
+  throw new Error(`Gemini embedding generation failed (${model}): ${msg}`);
+}
+
+/**
+ * Generates embeddings with bounded concurrency and checkpoint callbacks per completed batch
+ * so failed or interrupted jobs resume from the exact remaining chunks.
+ */
+export async function generateDocumentEmbeddings(
+  chunkTexts: string[],
+  docTitle: string,
+  onProgress?: (completed: number, total: number) => void,
+  options?: {
+    chunkIds?: string[];
+    existingEmbeddings?: Record<string, number[]>;
+    batchSize?: number;
+    concurrency?: number;
+    maxRetries?: number;
+    shouldCancel?: () => boolean;
+    onBatchCompleted?: (batchEntries: Array<{ chunkId: string; vector: number[] }>) => void;
+  }
+): Promise<EmbeddingResult> {
+  if (chunkTexts.length === 0) {
+    throw new Error('Cannot generate embeddings for empty chunk list.');
+  }
+
+  const chunkIds = options?.chunkIds || chunkTexts.map((_, i) => String(i));
+  const existing = options?.existingEmbeddings || {};
+  const batchSize = Math.max(1, Math.min(100, options?.batchSize ?? config.embeddingBatchSize));
+  const concurrency = Math.max(1, Math.min(4, options?.concurrency ?? config.embeddingConcurrency));
+  const maxRetries = options?.maxRetries ?? config.embeddingMaxRetries;
+
+  const vectors: number[][] = new Array(chunkTexts.length);
+  const missingIndices: number[] = [];
+
+  for (let i = 0; i < chunkTexts.length; i++) {
+    const cid = chunkIds[i];
+    if (existing[cid] && existing[cid].length === config.geminiEmbeddingDim) {
+      vectors[i] = existing[cid];
+    } else {
+      missingIndices.push(i);
+    }
+  }
+
+  let completed = chunkTexts.length - missingIndices.length;
+  if (onProgress && completed > 0) {
+    onProgress(completed, chunkTexts.length);
+  }
+
+  if (missingIndices.length > 0) {
+    const batches: number[][] = [];
+    for (let i = 0; i < missingIndices.length; i += batchSize) {
+      batches.push(missingIndices.slice(i, i + batchSize));
+    }
+
+    let cursor = 0;
+    let batchCount = 0;
+
+    const worker = async () => {
+      while (cursor < batches.length) {
+        if (options?.shouldCancel?.()) {
+          throw new Error('JOB_CANCELLED');
+        }
+        const batchIdx = cursor++;
+        const idxs = batches[batchIdx];
+        const batchTexts = idxs.map((idx) => chunkTexts[idx].trim() || ' ');
+        const batchVectors = await embedBatchWithRetry(
+          batchTexts,
+          'RETRIEVAL_DOCUMENT',
+          docTitle,
+          maxRetries
+        );
+
+        const checkpointEntries: Array<{ chunkId: string; vector: number[] }> = [];
+        for (let j = 0; j < idxs.length; j++) {
+          const globalIdx = idxs[j];
+          vectors[globalIdx] = batchVectors[j];
+          checkpointEntries.push({ chunkId: chunkIds[globalIdx], vector: batchVectors[j] });
+        }
+
+        batchCount += 1;
+        completed += idxs.length;
+        options?.onBatchCompleted?.(checkpointEntries);
+        onProgress?.(completed, chunkTexts.length);
+
+        if (config.embeddingDelayMs > 0 && cursor < batches.length) {
+          await sleep(config.embeddingDelayMs);
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: Math.min(concurrency, batches.length) }, () => worker()));
+
+    return {
+      vectors,
+      model: config.geminiEmbeddingModel,
+      dimensions: vectors[0].length,
+      batchCount,
+    };
+  }
+
+  return {
+    vectors,
+    model: config.geminiEmbeddingModel,
+    dimensions: vectors[0].length,
+    batchCount: 0,
+  };
+}
+
+export async function generateQueryEmbedding(query: string): Promise<{
+  vector: number[];
+  model: string;
+  dimensions: number;
+}> {
+  const cleaned = query.trim();
+  if (!cleaned) {
+    throw new Error('Cannot embed an empty query.');
+  }
+
+  const vectors = await embedBatchWithRetry([cleaned], 'RETRIEVAL_QUERY');
+  return {
+    vector: vectors[0],
+    model: config.geminiEmbeddingModel,
+    dimensions: vectors[0].length,
+  };
+}

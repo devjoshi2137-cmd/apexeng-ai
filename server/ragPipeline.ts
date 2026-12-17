@@ -582,8 +582,32 @@ async function generateContentWithModelFallback(
         lastErr = err;
         const msg = err instanceof Error ? err.message : String(err);
         errorsByModel.push(`${model}: ${msg.slice(0, 180)}`);
+
+        // Some lightweight Gemini models reject `systemInstruction` ("Developer instruction is not enabled");
+        // retry immediately on the same model by folding systemInstruction into user content instead of failing.
+        if (/developer instruction is not enabled/i.test(msg) && generationConfig?.systemInstruction) {
+          try {
+            const sysText = String(generationConfig.systemInstruction);
+            const strippedConfig = { ...generationConfig };
+            delete strippedConfig.systemInstruction;
+            const foldedContents = Array.isArray(contents)
+              ? [{ role: 'user', parts: [{ text: `INSTRUCTIONS:\n${sysText}\n\n` }, ...((contents[0]?.parts as Array<Record<string, unknown>>) || [])] }]
+              : `INSTRUCTIONS:\n${sysText}\n\n${String(contents)}`;
+            const retryResp = await ai.models.generateContent({
+              model,
+              contents: foldedContents as never,
+              config: strippedConfig,
+            });
+            cachedWorkingGenModel = model;
+            return { text: retryResp.text || '', modelUsed: model };
+          } catch (innerErr) {
+            const innerMsg = innerErr instanceof Error ? innerErr.message : String(innerErr);
+            errorsByModel.push(`${model}(folded): ${innerMsg.slice(0, 150)}`);
+          }
+        }
+
         const canFallback =
-          /404|not found|unsupported|does not exist|invalid model|429|RESOURCE_EXHAUSTED|503|quota/i.test(
+          /404|not found|unsupported|does not exist|invalid model|429|RESOURCE_EXHAUSTED|503|quota|developer instruction/i.test(
             msg
           );
         if (!canFallback) {

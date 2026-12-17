@@ -149,9 +149,9 @@ export function renderKatexHtml(latex: string, displayMode: boolean): string {
 export function renderInlineWithMath(segment: string): React.ReactNode {
   if (!segment) return segment;
 
-  // Match $$...$$, \[...\], $...$ (non-empty, not starting with digit currency ambiguity unless clearly closed), \(...\), **...**, *...*, `...`
+  // Match $$...$$, \[...\], \(...\), inline $...$ (including "$1 / (hA)$", while still avoiding unclosed currency like "$100"), **...**, *...*, `...`
   const tokenRegex =
-    /(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\$(?!\d+(?:[.,]\d+)?(?:\s|$))[^\n$]+?\$|\*\*[^*]+\*\*|\*[^*\n]+?\*|`[^`]+`)/g;
+    /(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\$(?!\d+(?:[.,]\d+)?(?:\s+[A-Za-z]{3,}|$))[^\n$]{1,140}?\$|\*\*[^*]+\*\*|\*[^*\n]+?\*|`[^`]+`)/g;
 
   const parts = segment.split(tokenRegex);
   return parts.map((part, idx) => {
@@ -176,6 +176,13 @@ export function renderInlineWithMath(segment: string): React.ReactNode {
       (part.startsWith('\\(') && part.endsWith('\\)') && part.length > 4)
     ) {
       const rawInner = part.startsWith('\\(') ? part.slice(2, -2) : part.slice(1, -1);
+      // Guard against accidentally paired distant prose delimiters (e.g., > 6 multi-letter English words without LaTeX commands)
+      const proseWords = (rawInner.match(/\b[a-z]{4,}\b/g) || []).filter(
+        (w) => !/^(?:frac|sqrt|cdot|times|delta|partial|nabla|sigma|alpha|beta|gamma|rho|theta|infty|mathrm|text|body|slab|left|right)$/.test(w)
+      );
+      if (proseWords.length > 5 && !/\\(?:frac|partial|nabla|Delta|sigma|alpha|rho|cdot|mathrm)/.test(rawInner)) {
+        return part;
+      }
       const inner = replaceUnicodeSymbols(rawInner.trim());
       return (
         <span

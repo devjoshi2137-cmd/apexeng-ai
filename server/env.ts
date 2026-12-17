@@ -249,5 +249,46 @@ export function saveGeminiApiKeyToEnvLocal(rawKey: string): BackendEnvStatus {
   return loadBackendEnv();
 }
 
+export function saveQdrantConfigToEnvLocal(params: {
+  url: string;
+  apiKey?: string;
+  collection?: string;
+}): BackendEnvStatus {
+  const cleanedUrl = params.url.trim().replace(/^["']|["']$/g, '').replace(/\/+$/, '').trim();
+  if (!cleanedUrl || !/^https?:\/\//i.test(cleanedUrl)) {
+    throw new Error('Please provide a valid http:// or https:// Qdrant URL.');
+  }
+  const cleanedApiKey = (params.apiKey || '').trim().replace(/^["']|["']$/g, '').trim();
+  const cleanedCollection = (params.collection || '').trim().replace(/^["']|["']$/g, '').trim();
+
+  const envLocalPath = path.join(PROJECT_ROOT, '.env.local');
+  let existingLines: string[] = [];
+  if (fs.existsSync(envLocalPath)) {
+    const buf = fs.readFileSync(envLocalPath);
+    let content: string;
+    if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+      content = buf.slice(2).toString('utf16le');
+    } else {
+      content = buf.toString('utf-8');
+      if (content.charCodeAt(0) === 0xfeff) content = content.slice(1);
+    }
+    existingLines = content
+      .split(/\r?\n/)
+      .filter((line) => !/^\s*QDRANT_(?:URL|API_KEY|COLLECTION)\s*=/.test(line));
+    while (existingLines.length > 0 && existingLines[existingLines.length - 1] === '') {
+      existingLines.pop();
+    }
+  }
+  existingLines.push(`QDRANT_URL="${cleanedUrl}"`);
+  if (cleanedApiKey) {
+    existingLines.push(`QDRANT_API_KEY="${cleanedApiKey}"`);
+  }
+  if (cleanedCollection) {
+    existingLines.push(`QDRANT_COLLECTION="${cleanedCollection}"`);
+  }
+  fs.writeFileSync(envLocalPath, existingLines.join('\n') + '\n', 'utf-8');
+  return loadBackendEnv();
+}
+
 // Run immediately as soon as server/env.ts is imported at the top of server.ts
 loadBackendEnv();

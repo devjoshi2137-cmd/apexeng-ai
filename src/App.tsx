@@ -25,6 +25,7 @@ import { Activity, AlertCircle,
 } from 'lucide-react';
 import { ConfigDiagnosticsModal } from './components/ConfigDiagnosticsModal';
 import { DiagnosticsPanel } from './components/DiagnosticsPanel';
+import { EquationFormulaView, MathBlock, renderInlineWithMath } from './components/MathRenderer';
 import { PdfViewer } from './components/PdfViewer';
 import {
   DEFAULT_PIPELINE_CONFIG,
@@ -59,86 +60,68 @@ const PROCESSING_STATUSES = new Set([
 ]);
 
 function renderFormattedText(text: string): React.ReactNode {
-  const lines = text.split('\n');
-  return lines.map((line, idx) => {
-    const trimmed = line.trim();
-    if (!trimmed) {
-      return <div key={idx} className="h-2" />;
+  // Handle multi-line $$...$$ and \[...\] display equations cleanly before line-by-line markdown parsing
+  const blockSegments = text.split(/(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\])/g);
+
+  return blockSegments.flatMap((seg, segIdx) => {
+    if (
+      (seg.startsWith('$$') && seg.endsWith('$$') && seg.length > 4) ||
+      (seg.startsWith('\\[') && seg.endsWith('\\]') && seg.length > 4)
+    ) {
+      return [<MathBlock key={`mb-${segIdx}`} latex={seg} />];
     }
 
-    const renderInline = (segment: string) => {
-      const parts = segment.split(/(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)/g);
-      return parts.map((part, pIdx) => {
-        if (part.startsWith('**') && part.endsWith('**')) {
-          return (
-            <strong key={pIdx} className="font-semibold text-white">
-              {part.slice(2, -2)}
-            </strong>
-          );
-        }
-        if (part.startsWith('*') && part.endsWith('*') && part.length > 2) {
-          return (
-            <em key={pIdx} className="italic text-slate-300">
-              {part.slice(1, -1)}
-            </em>
-          );
-        }
-        if (part.startsWith('`') && part.endsWith('`')) {
-          return (
-            <code
-              key={pIdx}
-              className="px-1.5 py-0.5 rounded bg-slate-800/90 text-cyan-300 font-mono text-[12px] border border-slate-700/70"
-            >
-              {part.slice(1, -1)}
-            </code>
-          );
-        }
-        return part;
-      });
-    };
+    const lines = seg.split('\n');
+    return lines.map((line, idx) => {
+      const key = `${segIdx}-${idx}`;
+      const trimmed = line.trim();
+      if (!trimmed) {
+        return <div key={key} className="h-2" />;
+      }
 
-    if (trimmed.startsWith('#### ')) {
-      return (
-        <h5 key={idx} className="text-xs font-semibold uppercase tracking-wider text-cyan-300 mt-2 mb-0.5">
-          {renderInline(trimmed.slice(5))}
-        </h5>
-      );
-    }
-    if (trimmed.startsWith('### ')) {
-      return (
-        <h4 key={idx} className="text-sm font-semibold text-cyan-300 mt-2.5 mb-1">
-          {renderInline(trimmed.slice(4))}
-        </h4>
-      );
-    }
-    if (trimmed.startsWith('## ')) {
-      return (
-        <h3 key={idx} className="text-base font-bold text-white mt-2.5 mb-1">
-          {renderInline(trimmed.slice(3))}
-        </h3>
-      );
-    }
-    if (trimmed.startsWith('- ') || trimmed.startsWith('* ') || trimmed.startsWith('• ')) {
-      return (
-        <div key={idx} className="flex items-start space-x-2 pl-1">
-          <span className="text-cyan-400 mt-2 w-1.5 h-1.5 rounded-full bg-cyan-400 shrink-0" />
-          <span className="flex-1">{renderInline(trimmed.slice(2))}</span>
-        </div>
-      );
-    }
-    const numMatch = trimmed.match(/^(\d+)\.\s+(.+)$/);
-    if (numMatch) {
-      return (
-        <div key={idx} className="flex items-start space-x-2 pl-1">
-          <span className="text-cyan-400 font-mono text-xs font-semibold mt-0.5 shrink-0">
-            {numMatch[1]}.
-          </span>
-          <span className="flex-1">{renderInline(numMatch[2])}</span>
-        </div>
-      );
-    }
+      if (trimmed.startsWith('#### ')) {
+        return (
+          <h5 key={key} className="text-xs font-semibold uppercase tracking-wider text-cyan-300 mt-2 mb-0.5">
+            {renderInlineWithMath(trimmed.slice(5))}
+          </h5>
+        );
+      }
+      if (trimmed.startsWith('### ')) {
+        return (
+          <h4 key={key} className="text-sm font-semibold text-cyan-300 mt-2.5 mb-1">
+            {renderInlineWithMath(trimmed.slice(4))}
+          </h4>
+        );
+      }
+      if (trimmed.startsWith('## ')) {
+        return (
+          <h3 key={key} className="text-base font-bold text-white mt-2.5 mb-1">
+            {renderInlineWithMath(trimmed.slice(3))}
+          </h3>
+        );
+      }
+      if (trimmed.startsWith('- ') || trimmed.startsWith('* ') || trimmed.startsWith('• ')) {
+        return (
+          <div key={key} className="flex items-start space-x-2 pl-1">
+            <span className="text-cyan-400 mt-2 w-1.5 h-1.5 rounded-full bg-cyan-400 shrink-0" />
+            <span className="flex-1">{renderInlineWithMath(trimmed.slice(2))}</span>
+          </div>
+        );
+      }
+      const numMatch = trimmed.match(/^(\d+)\.\s+(.+)$/);
+      if (numMatch) {
+        return (
+          <div key={key} className="flex items-start space-x-2 pl-1">
+            <span className="text-cyan-400 font-mono text-xs font-semibold mt-0.5 shrink-0">
+              {numMatch[1]}.
+            </span>
+            <span className="flex-1">{renderInlineWithMath(numMatch[2])}</span>
+          </div>
+        );
+      }
 
-    return <p key={idx}>{renderInline(line)}</p>;
+      return <p key={key}>{renderInlineWithMath(line)}</p>;
+    });
   });
 }
 
@@ -470,6 +453,29 @@ export default function App() {
       const data = await res.json();
       if (!res.ok || !data.success) {
         return { ok: false, error: data.error || `Validation failed (${res.status})` };
+      }
+      await fetchHealth(true);
+      await fetchDocuments();
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Request failed' };
+    }
+  };
+
+  const handleSaveQdrantConfig = async (params: {
+    url: string;
+    apiKey?: string;
+    collection?: string;
+  }): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const res = await fetch('/api/config/qdrant', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(params),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        return { ok: false, error: data.error || `Qdrant connection failed (${res.status})` };
       }
       await fetchHealth(true);
       await fetchDocuments();
@@ -1199,13 +1205,11 @@ export default function App() {
                                         </span>
                                       )}
                                     </div>
-                                    <div className="px-3 py-2 rounded-lg bg-slate-900 border border-blue-500/25 font-mono text-xs sm:text-sm text-cyan-200 overflow-x-auto whitespace-pre-wrap break-words">
-                                      {eq.formula}
-                                    </div>
+                                    <EquationFormulaView formula={eq.formula} />
                                     {eq.meaning && (
-                                      <p className="text-[11px] text-slate-300/90 leading-relaxed">
-                                        {eq.meaning}
-                                      </p>
+                                      <div className="text-[11px] text-slate-300/90 leading-relaxed">
+                                        {renderInlineWithMath(eq.meaning)}
+                                      </div>
                                     )}
                                   </div>
                                 ))}
@@ -1413,6 +1417,7 @@ export default function App() {
           isProbing={isProbingHealth}
           onProbe={() => void fetchHealth(true)}
           onSaveGeminiKey={handleSaveGeminiKey}
+          onSaveQdrantConfig={handleSaveQdrantConfig}
           onRetryDoc={(docId, mode) => void handleReindexDoc(docId, mode)}
           onClose={() => setShowDiagnosticsModal(false)}
         />

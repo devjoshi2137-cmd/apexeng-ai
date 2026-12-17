@@ -9,8 +9,9 @@ import { createServer as createViteServer } from 'vite';
 import { bm25Index } from './server/bm25.js';
 import { config, reloadConfig } from './server/config.js';
 import { checkGeminiStatus } from './server/embeddings.js';
-import { cleanApiKey, getBackendEnvStatus, saveGeminiApiKeyToEnvLocal } from './server/env.js';
+import { cleanApiKey, getBackendEnvStatus, saveGeminiApiKeyToEnvLocal, saveQdrantConfigToEnvLocal } from './server/env.js';
 import { GoogleGenAI } from '@google/genai';
+import { QdrantClient } from '@qdrant/js-client-rest';
 import {
   processAndIndexDocument,
   resolvePipelineConfig,
@@ -18,7 +19,7 @@ import {
 } from './server/indexer.js';
 import { jobManager } from './server/jobManager.js';
 import { renderSinglePageThumbnailOnDemand } from './server/pdfMultimodal.js';
-import { qdrantStore } from './server/qdrant.js';
+import { normalizeQdrantUrl, qdrantStore } from './server/qdrant.js';
 import { resolveRetrievalConfig, runHybridRAGQuery } from './server/ragPipeline.js';
 import { storage } from './server/storage.js';
 import type { EngineeringDoc, PipelinePerformanceConfig, RetrievalDiagnostics } from './server/types.js';
@@ -123,6 +124,71 @@ app.post('/api/config/gemini-key', async (req, res) => {
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Failed to save Gemini API key';
+    return res.status(500).json({ success: false, error: msg });
+  }
+});
+
+// Save & validate QDRANT_URL / QDRANT_API_KEY securely server-side into .env.local (never echoes secret key)
+app.post('/api/config/qdrant', async (req, res) => {
+  try {
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url : '';
+    const rawApiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey : '';
+    const rawCollection = typeof req.body?.collection === 'string' ? req.body.collection : '';
+    const normalizedUrl = normalizeQdrantUrl(rawUrl);
+    if (!rawUrl.trim() || !/^https?:\/\//i.test(normalizedUrl)) {
+      return res.status(400).json({
+        success: false,
+        error: 'A valid Qdrant URL (e.g., https://cluster-id.aws.cloud.qdrant.io:6333 or http://localhost:6333) is required.',
+      });
+    }
+
+    const testClient = new QdrantClient({
+      url: normalizedUrl,
+      apiKey: rawApiKey.trim() || undefined,
+      checkCompatibility: false,
+    });
+    try {
+      await Promise.race([
+        testClient.getCollections(),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('Qdrant connection probe timed out after 5000ms')), 5000)
+        ),
+      ]);
+    } catch (probeErr) {
+      const msg = probeErr instanceof Error ? probeErr.message : String(probeErr);
+      return res.status(400).json({
+        success: false,
+        error: `Could not connect to Qdrant at ${normalizedUrl}: ${msg}`,
+      });
+    }
+
+    saveQdrantConfigToEnvLocal({
+      url: normalizedUrl,
+      apiKey: rawApiKey,
+      collection: rawCollection,
+    });
+    reloadConfig();
+    const qdrant = await qdrantStore.getStatus();
+    if (qdrant.connected) {
+      try {
+        await qdrantStore.ensureCollection(config.geminiEmbeddingDim);
+      } catch (dimErr) {
+        const msg = dimErr instanceof Error ? dimErr.message : String(dimErr);
+        return res.status(400).json({
+          success: false,
+          error: `Connected to Qdrant, but collection dimension validation failed: ${msg}`,
+          qdrant,
+        });
+      }
+    }
+    const refreshedStatus = await qdrantStore.getStatus();
+    return res.json({
+      success: refreshedStatus.connected,
+      qdrant: refreshedStatus,
+      savedTo: getBackendEnvStatus().recommendedEnvFile,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to configure Qdrant';
     return res.status(500).json({ success: false, error: msg });
   }
 });

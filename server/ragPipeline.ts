@@ -162,6 +162,10 @@ function analyzeQueryIntent(
     technicalSubject = 'Steady-State vs. Transient (Unsteady) Heat Transfer';
     expansions.push('steady state unsteady transient time-dependent variation thermal storage temperature distribution');
   }
+  if (/\b(?:thermal\s+resistance|electrical\s+analogy)\b/i.test(lower)) {
+    technicalSubject = 'Thermal Resistance & Electrical Analogy';
+    expansions.push('thermal resistance electrical analogy Ohm law current potential network series parallel L/(kA) 1/(hA)');
+  }
   if (wantsEquations && /\bheat\s+transfer\b/i.test(lower)) {
     expansions.push('Fourier law Newton cooling Stefan-Boltzmann heat flux thermal conductivity heat transfer coefficient');
   }
@@ -1619,11 +1623,12 @@ RESPONSE CLARITY, GROUNDING & SEPARATION OF THEORY VS EQUATIONS:
   - Clearly label any brief bridging clarification that goes beyond verbatim evidence as "(General context)".
 - Put ALL relevant mathematical formulas/equations in the dedicated structured "equations" array (separate from theory prose! If no equation exists in evidence for a conceptual query, return "equations": []):
   - "name": concise equation name or number (e.g., "Fourier's Law of Heat Conduction (1.8)")
-  - "formula": clean, readable standalone formula preserving exact symbols and constants (e.g., "q = -k * (dT/dx)" or "Q = h * A * (Tw - T∞)")
-  - "meaning": plain-English explanation of what the equation calculates AND every variable with its standard engineering units (e.g., "q: heat flux [W/m²], k: thermal conductivity [W/m·K], dT/dx: temperature gradient [K/m]")
+  - "formula": valid LaTeX math (no outer $...$ wrappers) formatted for KaTeX rendering — use \\frac{}{} for fractions, proper Greek symbols (\\Delta, \\sigma, \\alpha, \\rho, \\partial, \\nabla), and subscripts/superscripts (e.g., "Q = \\frac{\\Delta T}{R_t}" or "q = -k \\frac{dT}{dx}" or "e_b(T) = \\sigma T^4")
+  - "meaning": plain-English explanation of what the equation calculates AND every variable with its standard engineering units using clean inline $...$ KaTeX notation (e.g., "$q$: heat flux $[\\mathrm{W/m^2}]$, $k$: thermal conductivity $[\\mathrm{W/(m\\cdot K)}]$, $dT/dx$: temperature gradient $[\\mathrm{K/m}]$")
   - "sourcePage": exact "Page N"
 - Extract key constants, units, assumptions, and parameters into "keyParameters".
 - Provide 2-3 useful, domain-specific "suggestedFollowUps".
+- Use clean inline LaTeX delimiters ($...$) whenever writing mathematical symbols or derivatives inside prose (e.g., $\\partial T / \\partial t$, $\\Delta T$, $R_t$).
 
 STRICT GROUNDING RULES:
 1. Answer EXCLUSIVELY from retrieved EVIDENCE passages and attached images. Never fabricate facts, equations, units, figure numbers, or citations.

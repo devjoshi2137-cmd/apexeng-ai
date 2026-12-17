@@ -14,23 +14,39 @@ export interface QdrantStatus {
   error?: string;
 }
 
+export function normalizeQdrantUrl(rawUrl: string): string {
+  const trimmed = (rawUrl || '').trim().replace(/^["']|["']$/g, '').replace(/\/+$/, '').trim();
+  if (!trimmed) return 'http://localhost:6333';
+  if (!/^https?:\/\//i.test(trimmed)) {
+    return `http://${trimmed}`;
+  }
+  return trimmed;
+}
+
 class QdrantVectorStore {
   private client: QdrantClient | null = null;
+  private clientConfigKey: string = '';
   private verifiedDimension: number | null = null;
+  private verifiedCollection: string = '';
 
   private getClient(): QdrantClient {
-    if (!this.client) {
+    const normalizedUrl = normalizeQdrantUrl(config.qdrantUrl);
+    const key = `${normalizedUrl}|${config.qdrantApiKey || ''}`;
+    if (!this.client || this.clientConfigKey !== key) {
       this.client = new QdrantClient({
-        url: config.qdrantUrl,
+        url: normalizedUrl,
         apiKey: config.qdrantApiKey,
         checkCompatibility: false,
       });
+      this.clientConfigKey = key;
+      this.verifiedDimension = null;
+      this.verifiedCollection = '';
     }
     return this.client;
   }
 
   async ensureCollection(vectorDim: number): Promise<void> {
-    if (this.verifiedDimension === vectorDim) return;
+    if (this.verifiedDimension === vectorDim && this.verifiedCollection === config.qdrantCollection) return;
 
     const client = this.getClient();
     const collectionsResp = await client.getCollections();
@@ -65,6 +81,7 @@ class QdrantVectorStore {
       }
 
       this.verifiedDimension = vectorDim;
+      this.verifiedCollection = config.qdrantCollection;
       console.log(
         `[Qdrant] Created collection "${config.qdrantCollection}" (size=${vectorDim}, distance=Cosine)`
       );
@@ -85,6 +102,7 @@ class QdrantVectorStore {
     }
 
     this.verifiedDimension = vectorDim;
+    this.verifiedCollection = config.qdrantCollection;
   }
 
   async upsertDocumentChunks(
@@ -299,7 +317,7 @@ class QdrantVectorStore {
       const msg = err instanceof Error ? err.message : String(err);
       return {
         connected: false,
-        url: config.qdrantUrl,
+        url: normalizeQdrantUrl(config.qdrantUrl),
         collection: config.qdrantCollection,
         collectionExists: false,
         pointsCount: 0,

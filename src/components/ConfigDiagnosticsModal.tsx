@@ -22,6 +22,11 @@ interface ConfigDiagnosticsModalProps {
   isProbing: boolean;
   onProbe: () => void;
   onSaveGeminiKey: (apiKey: string) => Promise<{ ok: boolean; error?: string }>;
+  onSaveQdrantConfig?: (params: {
+    url: string;
+    apiKey?: string;
+    collection?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
   onRetryDoc: (docId: string, mode: IndexingMode) => void;
   onClose: () => void;
 }
@@ -65,12 +70,41 @@ export const ConfigDiagnosticsModal: React.FC<ConfigDiagnosticsModalProps> = ({
   isProbing,
   onProbe,
   onSaveGeminiKey,
+  onSaveQdrantConfig,
   onRetryDoc,
   onClose,
 }) => {
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [isSavingKey, setIsSavingKey] = useState(false);
   const [saveKeyFeedback, setSaveKeyFeedback] = useState<{ ok: boolean; message: string } | null>(null);
+  const [qdrantUrlInput, setQdrantUrlInput] = useState('');
+  const [qdrantKeyInput, setQdrantKeyInput] = useState('');
+  const [isSavingQdrant, setIsSavingQdrant] = useState(false);
+  const [saveQdrantFeedback, setSaveQdrantFeedback] = useState<{ ok: boolean; message: string } | null>(null);
+
+  const handleSaveQdrantSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onSaveQdrantConfig || !qdrantUrlInput.trim() || isSavingQdrant) return;
+    setIsSavingQdrant(true);
+    setSaveQdrantFeedback(null);
+    const res = await onSaveQdrantConfig({
+      url: qdrantUrlInput.trim(),
+      apiKey: qdrantKeyInput.trim() || undefined,
+    });
+    setIsSavingQdrant(false);
+    if (res.ok) {
+      setQdrantKeyInput('');
+      setSaveQdrantFeedback({
+        ok: true,
+        message: 'Qdrant verified & connected! Click Resume below on pending PDFs to insert vectors.',
+      });
+    } else {
+      setSaveQdrantFeedback({
+        ok: false,
+        message: res.error || 'Failed to connect to Qdrant.',
+      });
+    }
+  };
 
   const handleSaveKeySubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -341,6 +375,49 @@ export const ConfigDiagnosticsModal: React.FC<ConfigDiagnosticsModalProps> = ({
               </div>
               <div className="text-[11px] text-slate-400 font-mono break-all">{q?.url || '—'}</div>
               {q?.error && <p className="text-[11px] text-red-300/90 break-words">{q.error}</p>}
+              {!q?.connected && (
+                <p className="text-[10px] text-amber-300/90 leading-snug">
+                  Set <code className="text-amber-200">QDRANT_URL</code> &amp;{' '}
+                  <code className="text-amber-200">QDRANT_API_KEY</code> in Render Env Vars (or test live below).
+                </p>
+              )}
+              {onSaveQdrantConfig && (
+                <form onSubmit={(e) => void handleSaveQdrantSubmit(e)} className="pt-1 space-y-1.5">
+                  <input
+                    type="text"
+                    value={qdrantUrlInput}
+                    onChange={(e) => setQdrantUrlInput(e.target.value)}
+                    placeholder="https://cluster.cloud.qdrant.io:6333"
+                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-[10px] text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500"
+                  />
+                  <div className="flex items-center space-x-1">
+                    <input
+                      type="password"
+                      value={qdrantKeyInput}
+                      onChange={(e) => setQdrantKeyInput(e.target.value)}
+                      placeholder="Qdrant API Key (optional)"
+                      autoComplete="off"
+                      className="flex-1 min-w-0 bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-[10px] text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500"
+                    />
+                    <button
+                      type="submit"
+                      disabled={isSavingQdrant || !qdrantUrlInput.trim()}
+                      className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-[10px] font-semibold shrink-0"
+                    >
+                      {isSavingQdrant ? '...' : 'Connect'}
+                    </button>
+                  </div>
+                  {saveQdrantFeedback && (
+                    <div
+                      className={`text-[10px] leading-snug ${
+                        saveQdrantFeedback.ok ? 'text-emerald-300' : 'text-red-300'
+                      }`}
+                    >
+                      {saveQdrantFeedback.message}
+                    </div>
+                  )}
+                </form>
+              )}
             </div>
 
             {/* 7. Qdrant Collection Status */}

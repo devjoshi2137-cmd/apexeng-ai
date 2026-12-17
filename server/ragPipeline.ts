@@ -547,11 +547,19 @@ async function generateContentWithModelFallback(
   generationConfig: Record<string, unknown>
 ): Promise<{ text: string; modelUsed: string }> {
   const ai = getGeminiClient();
-  const candidates = [preferredModel, ...config.geminiFallbackModels.filter((m) => m !== preferredModel)];
+  // Try active 2.5 models before any legacy fallback model so a deprecated 404 never masks 429/503 retries
+  const activeDefaults = ['gemini-2.5-flash', 'gemini-2.5-flash-lite'];
+  const rawList = [preferredModel, ...config.geminiFallbackModels, ...activeDefaults];
+  const candidates = Array.from(new Set(rawList.filter(Boolean)));
+  const nonDeprecated = candidates.filter((m) => !/^gemini-2\.0-flash(?:-exp)?$/i.test(m));
+  const orderedCandidates = nonDeprecated.length > 0 ? nonDeprecated : candidates;
+
   let lastErr: unknown;
+  let errorsByModel: string[] = [];
 
   for (let pass = 0; pass < 2; pass++) {
-    for (const model of candidates) {
+    errorsByModel = [];
+    for (const model of orderedCandidates) {
       try {
         const response = await ai.models.generateContent({
           model,
@@ -562,6 +570,7 @@ async function generateContentWithModelFallback(
       } catch (err) {
         lastErr = err;
         const msg = err instanceof Error ? err.message : String(err);
+        errorsByModel.push(`${model}: ${msg.slice(0, 180)}`);
         const canFallback =
           /404|not found|unsupported|does not exist|invalid model|429|RESOURCE_EXHAUSTED|503|quota/i.test(
             msg
@@ -573,9 +582,9 @@ async function generateContentWithModelFallback(
       }
     }
 
-    const lastMsg = lastErr instanceof Error ? lastErr.message : String(lastErr);
-    if (pass === 0 && /429|RESOURCE_EXHAUSTED|503/i.test(lastMsg)) {
-      const retryMatch = lastMsg.match(/retry in\s*([\d.]+)s/i);
+    const combinedErrText = errorsByModel.join(' | ');
+    if (pass === 0 && /429|RESOURCE_EXHAUSTED|503/i.test(combinedErrText)) {
+      const retryMatch = combinedErrText.match(/retry in\s*([\d.]+)s/i);
       const waitMs = retryMatch
         ? Math.min(6000, Math.max(1500, Math.ceil(parseFloat(retryMatch[1]) * 1000)))
         : 2500;
@@ -585,7 +594,7 @@ async function generateContentWithModelFallback(
     break;
   }
 
-  const msg = lastErr instanceof Error ? lastErr.message : String(lastErr);
+  const msg = errorsByModel.length > 0 ? errorsByModel.join(' || ') : lastErr instanceof Error ? lastErr.message : String(lastErr);
   throw new Error(`Gemini generation failed across configured models: ${msg}`);
 }
 

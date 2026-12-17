@@ -41,14 +41,15 @@ function buildConfigSnapshot() {
 
     // Gemini Configuration
     geminiApiKey: cleanApiKey(process.env.GEMINI_API_KEY),
-    geminiModel: (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim(),
+    geminiModel: (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim(),
     geminiVisionModel: (
       process.env.GEMINI_VISION_MODEL ||
       process.env.GEMINI_MODEL ||
-      'gemini-2.5-flash'
+      'gemini-3.5-flash-lite'
     ).trim(),
     geminiFallbackModels: (
-      process.env.GEMINI_FALLBACK_MODELS || 'gemini-2.5-flash,gemini-2.5-flash-lite'
+      process.env.GEMINI_FALLBACK_MODELS ||
+      'gemini-3.5-flash-lite,gemini-3-flash,gemini-2.5-flash,gemini-2.5-flash-lite'
     )
       .split(',')
       .map((m) => m.trim())
@@ -56,7 +57,7 @@ function buildConfigSnapshot() {
     geminiRerankModel: (
       process.env.GEMINI_RERANK_MODEL ||
       process.env.GEMINI_MODEL ||
-      'gemini-2.5-flash'
+      'gemini-3.5-flash-lite'
     ).trim(),
     geminiEmbeddingModel: (process.env.GEMINI_EMBEDDING_MODEL || 'gemini-embedding-001').trim(),
     geminiEmbeddingDim: parseIntEnv('GEMINI_EMBEDDING_DIM', 768),

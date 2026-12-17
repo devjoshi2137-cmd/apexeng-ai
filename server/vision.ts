@@ -150,10 +150,13 @@ STRICT INSTRUCTIONS:
 4. Identify diagram type (e.g., Shell and Tube Heat Exchanger, Electrical Circuit Diagram, Engineering Flowchart, Block Diagram, Stress-Strain Graph, Engineering Table, Technical Drawing).
 5. Extract visible components, connections/relationships, flow directions, inputs/outputs, and readable numerical values.`;
 
-  const candidates = [
-    config.geminiVisionModel,
-    ...config.geminiFallbackModels.filter((m) => m !== config.geminiVisionModel),
-  ];
+  const candidates = Array.from(
+    new Set([
+      config.geminiVisionModel,
+      ...config.geminiFallbackModels.filter((m) => m !== config.geminiVisionModel),
+      'gemini-3.5-flash-lite',
+    ])
+  ).filter((m) => !/^gemini-2\.0-flash(?:-exp)?$/i.test(m));
 
   let lastErr: unknown;
   for (const model of candidates) {

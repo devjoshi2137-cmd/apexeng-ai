@@ -155,7 +155,7 @@ export async function checkGeminiStatus(forceProbe = false): Promise<GeminiStatu
     embeddingError = err instanceof Error ? err.message : String(err);
   }
 
-  // 2. Validate selected Vision / Generation model with a real API request
+  // 2. Validate selected Vision / Generation model with a real API generateContent request
   try {
     await ai.models.generateContent({
       model: config.geminiVisionModel,
@@ -164,11 +164,25 @@ export async function checkGeminiStatus(forceProbe = false): Promise<GeminiStatu
     });
     visionAvailable = true;
   } catch (genErr) {
-    try {
-      await ai.models.get({ model: config.geminiVisionModel });
-      visionAvailable = true;
-    } catch {
-      visionError = genErr instanceof Error ? genErr.message : String(genErr);
+    const genMsg = genErr instanceof Error ? genErr.message : String(genErr);
+    let fallbackWorked = false;
+    for (const fallbackModel of config.geminiFallbackModels) {
+      if (fallbackModel === config.geminiVisionModel) continue;
+      try {
+        await ai.models.generateContent({
+          model: fallbackModel,
+          contents: 'Respond with OK.',
+          config: { maxOutputTokens: 4, temperature: 0 },
+        });
+        visionAvailable = true;
+        fallbackWorked = true;
+        break;
+      } catch {
+        // try next fallback
+      }
+    }
+    if (!fallbackWorked) {
+      visionError = genMsg;
     }
   }
 

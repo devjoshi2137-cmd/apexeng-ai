@@ -541,18 +541,24 @@ export function fuseWithRRF(
   };
 }
 
+let cachedWorkingGenModel: string | null = null;
+
 async function generateContentWithModelFallback(
   preferredModel: string,
   contents: unknown,
   generationConfig: Record<string, unknown>
 ): Promise<{ text: string; modelUsed: string }> {
   const ai = getGeminiClient();
-  // Try active 2.5 models before any legacy fallback model so a deprecated 404 never masks 429/503 retries
-  const activeDefaults = ['gemini-2.5-flash', 'gemini-2.5-flash-lite'];
-  const rawList = [preferredModel, ...config.geminiFallbackModels, ...activeDefaults];
+  const activeDefaults = ['gemini-3.5-flash-lite', 'gemini-3-flash', 'gemini-2.5-flash', 'gemini-2.5-flash-lite'];
+  const rawList = [
+    ...(cachedWorkingGenModel ? [cachedWorkingGenModel] : []),
+    preferredModel,
+    ...config.geminiFallbackModels,
+    ...activeDefaults,
+  ];
   const candidates = Array.from(new Set(rawList.filter(Boolean)));
   const nonDeprecated = candidates.filter((m) => !/^gemini-2\.0-flash(?:-exp)?$/i.test(m));
-  const orderedCandidates = nonDeprecated.length > 0 ? nonDeprecated : candidates;
+  let orderedCandidates = nonDeprecated.length > 0 ? nonDeprecated : candidates;
 
   let lastErr: unknown;
   let errorsByModel: string[] = [];
@@ -566,6 +572,7 @@ async function generateContentWithModelFallback(
           contents: contents as never,
           config: generationConfig,
         });
+        cachedWorkingGenModel = model;
         return { text: response.text || '', modelUsed: model };
       } catch (err) {
         lastErr = err;
@@ -579,6 +586,34 @@ async function generateContentWithModelFallback(
           throw err;
         }
         console.warn(`[Gemini] Model "${model}" unavailable/throttled, trying next fallback:`, msg);
+      }
+    }
+
+    // If all candidates failed with 404, dynamically discover currently active Flash/Pro models via models.list()
+    if (pass === 0 && /404|not found/i.test(errorsByModel.join(' '))) {
+      try {
+        const pager = await ai.models.list({ config: { pageSize: 50 } });
+        const discovered: string[] = [];
+        for await (const m of pager) {
+          const shortName = String(m.name || '').replace(/^models\//, '');
+          const actions = Array.isArray(m.supportedActions) ? m.supportedActions : [];
+          if (
+            shortName &&
+            /gemini/i.test(shortName) &&
+            /flash/i.test(shortName) &&
+            (actions.length === 0 || actions.includes('generateContent')) &&
+            !orderedCandidates.includes(shortName)
+          ) {
+            discovered.push(shortName);
+          }
+        }
+        if (discovered.length > 0) {
+          discovered.sort((a, b) => b.localeCompare(a));
+          orderedCandidates = [...discovered, ...orderedCandidates];
+          continue;
+        }
+      } catch (listErr) {
+        console.warn('[Gemini] Dynamic model discovery failed:', listErr);
       }
     }
 

@@ -1,10 +1,165 @@
 import crypto from 'crypto';
 import type { ExtractedPage } from './pdfExtractor.js';
-import type { ContentType, DocumentChunk, NormalizedBoundingBox, VisualAsset } from './types.js';
+import type { ChunkRole, ContentType, DocumentChunk, NormalizedBoundingBox, VisualAsset } from './types.js';
 
 export interface ChunkingOptions {
   chunkSizeTokens: number;
   chunkOverlapTokens: number;
+}
+
+export function isTocLikeText(text: string): boolean {
+  if (!text) return false;
+  const solidDotLeaders = (text.match(/\.{4,}\s*\d*/g) || []).length;
+  const spacedDotLeaders = (text.match(/(?:\.\s+){4,}\.?\s*\d*/g) || []).length;
+  const totalDotLeaders = solidDotLeaders + spacedDotLeaders;
+  if (totalDotLeaders >= 2) return true;
+
+  if (/^\s*[ivxlcdm]+\s*(?:\||contents)\b/i.test(text) && (totalDotLeaders >= 1 || /\bcontents\b/i.test(text))) {
+    return true;
+  }
+
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length >= 4) {
+    const tocLikeLines = lines.filter((l) =>
+      /^(?:\d+(?:\.\d+)+|[IVXLCDM]+)\s+[A-Za-z].{3,70}\s+\d{1,4}$/.test(l)
+    ).length;
+    if (tocLikeLines >= 3) return true;
+  }
+
+  const numberedEntries = (
+    text.match(/\b\d+\.\d+(?:\.\d+)?\s+[A-Z][a-zA-Z\s-]{3,40}\s*(?:\.\s*){2,}\d+/g) || []
+  ).length;
+  if (numberedEntries >= 2) return true;
+
+  return false;
+}
+
+export function isFrontMatterOrMetadataText(text: string, pageNumber?: number): boolean {
+  if (!text) return false;
+  const lower = text.toLowerCase();
+
+  // Strong copyright / publishing / cataloging / permission markers
+  let metadataSignals = 0;
+  if (/copyright\s*©|©\s*\d{4}\s+by\b|\ball rights reserved\b/i.test(text)) metadataSignals += 3;
+  if (/\bu\.?s\.?\s+copyright law\b|\bberne international copyright\b|\breproduction or translation\b/i.test(lower))
+    metadataSignals += 3;
+  if (/\bcataloging-in-publication\b|\blibrary of congress\b|\blcc\s+[a-z]{1,4}\d+|\blcsh:\b|\bisbn[-:\s0-9x]{6,}/i.test(lower))
+    metadataSignals += 3;
+  if (/\bpublished by\b|\bprinted in\b|\btypeset in\b|\beditorial\b|\bpress\s*\|\s*[a-z]+/i.test(lower))
+    metadataSignals += 2;
+  if (/\bfor updates and information\b|\breport any errata\b|\bno warranties or representations\b|\baccept any liabilities\b/i.test(lower))
+    metadataSignals += 2;
+  if (/\bs\s*i\s*x\s*t\s*h\s+e\s*d\s*i\s*t\s*i\s*o\s*n\b|\b(?:first|second|third|fourth|fifth|sixth|seventh)\s+edition\b/i.test(lower))
+    metadataSignals += 2;
+  if (/\bnon-profit instructional use\b|\bcommercial purposes\b|\bdownload and print\b/i.test(lower))
+    metadataSignals += 2;
+
+  if (metadataSignals >= 3) return true;
+
+  // Preface / Book organization / Roman-numeral front matter pages (early pages without real numbered body chapters)
+  const startsWithBodyChapter =
+    /(?:^|\n)\s*(?:\d+\.\s+[A-Z][a-zA-Z\s]{3,}|Chapter\s+\d+\b|\d+\.\d+\s+[A-Z])/m.test(text);
+  const isPrefaceOrBookMap =
+    /\b(?:preface|foreword|acknowledgments?|organization of the book|about the authors?|to the instructor|to the student)\b/i.test(
+      lower
+    ) ||
+    /\bthe book consists of\b|\bchapters,\s*divided into\b|\b(?:fourth|fifth|sixth)\s+(?:\(\d{4}\)\s+and\s+\w+\s+)?editions?\b|\bhomework problems in this chapter\b|\bchapters?\s+\d+(?:,\s*\d+)?,?\s+and\s+\d+\b|\bchapter\s+\d+\s+(?:explores|introduces|covers|discusses|presents)\b/i.test(
+      lower
+    );
+
+  if (isPrefaceOrBookMap && !startsWithBodyChapter && (!pageNumber || pageNumber <= 16)) {
+    return true;
+  }
+
+  // Title-only cover page on early pages
+  if (
+    pageNumber &&
+    pageNumber <= 14 &&
+    !startsWithBodyChapter &&
+    (text.length < 700 && /\bby\b|\bedition\b|\buniversity\b|\binstitute of technology\b/i.test(lower))
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+export function isBackMatterIndexText(text: string, pageNumber?: number): boolean {
+  if (!text) return false;
+  if (/^\s*(?:subject|author|citation)\s+index\b/im.test(text)) return true;
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length >= 6 && (!pageNumber || pageNumber > 30)) {
+    const indexLines = lines.filter((l) =>
+      /^[A-Za-z][A-Za-z0-9\s,'’()-]{2,45}(?:,\s*\d{1,4}(?:–\d{1,4})?)+\s*$/.test(l)
+    ).length;
+    if (indexLines >= Math.max(5, Math.floor(lines.length * 0.55))) return true;
+  }
+  return false;
+}
+
+export function classifyChunkRole(
+  text: string,
+  pageNumber?: number,
+  explicitRole?: ChunkRole
+): ChunkRole {
+  if (explicitRole) return explicitRole;
+  if (isTocLikeText(text)) return 'toc';
+  if (isFrontMatterOrMetadataText(text, pageNumber)) return 'front_matter';
+  if (isBackMatterIndexText(text, pageNumber)) return 'index';
+  return 'body';
+}
+
+function cleanPageRunningHeadersFooters(text: string): string {
+  const lines = text.split(/\r?\n/);
+  const cleaned: string[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) {
+      cleaned.push('');
+      continue;
+    }
+
+    // Strip standalone Arabic/Roman page-number lines at page top/bottom
+    if ((i <= 2 || i >= lines.length - 3) && /^(?:\d{1,4}|[ivxlcdm]{1,6})$/i.test(trimmed)) {
+      continue;
+    }
+
+    // Strip typical running textbook headers like "4 | Introduction | §1.1", "§1.1 | Heat transfer | 5", "xii | Contents"
+    if (
+      /^\d{1,4}\s*\|\s*[A-Za-z][^|]{2,45}\|\s*§?\d+(?:\.\d+)*$/i.test(trimmed) ||
+      /^§?\d+(?:\.\d+)*\s*\|\s*[A-Za-z][^|]{2,45}\|\s*\d{1,4}$/i.test(trimmed) ||
+      /^[ivxlcdm]{1,6}\s*\|\s*Contents$/i.test(trimmed) ||
+      /^\d{1,4}\s*\|\s*CHAPTER\s+\d+\./i.test(trimmed) ||
+      /^\d{1,4}\s+CHAPTER\s+\d+\.\s+[A-Z0-9\s,&-]{4,60}$/.test(trimmed)
+    ) {
+      continue;
+    }
+
+    cleaned.push(lines[i]);
+  }
+
+  return cleaned.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+function detectSectionHeadingLine(line: string): string | undefined {
+  const t = line.trim();
+  if (!t || t.length < 4 || t.length > 105) return undefined;
+  if (/[.]{4,}|\|\s*\d+$/.test(t)) return undefined;
+  if (
+    /^(?:Part\s+[IVX]+\b|Chapter\s+\d+\b|\d+\.\s+[A-Z][a-zA-Z0-9\s,:'’()-]{2,}|§?\d+\.\d+(?:\.\d+)?\s+[A-Z][a-zA-Z0-9\s,:'’()-]{2,})/.test(
+      t
+    )
+  ) {
+    return t.replace(/^§\s*/, '').trim();
+  }
+  return undefined;
 }
 
 export function estimateTokenCount(text: string): number {
@@ -34,6 +189,10 @@ interface TextSegment {
   pageNumber: number;
   tokens: number;
   contentType: ContentType;
+  chunkRole: ChunkRole;
+  sectionTitle?: string;
+  isHeadingStart?: boolean;
+  hasEquationOrDef?: boolean;
   bbox?: NormalizedBoundingBox;
 }
 
@@ -52,6 +211,9 @@ function splitLongSegment(segment: TextSegment, maxTokens: number): TextSegment[
           pageNumber: segment.pageNumber,
           tokens: estimateTokenCount(buf),
           contentType: segment.contentType,
+          chunkRole: segment.chunkRole,
+          sectionTitle: segment.sectionTitle,
+          isHeadingStart: out.length === 0 ? segment.isHeadingStart : false,
           bbox: segment.bbox,
         });
         buf = line;
@@ -62,13 +224,26 @@ function splitLongSegment(segment: TextSegment, maxTokens: number): TextSegment[
     if (buf.trim()) {
       const bufTokens = estimateTokenCount(buf);
       if (bufTokens > maxTokens) {
-        out.push(...splitBySentences(buf, segment.pageNumber, maxTokens, segment.contentType, segment.bbox));
+        out.push(
+          ...splitBySentences(
+            buf,
+            segment.pageNumber,
+            maxTokens,
+            segment.contentType,
+            segment.chunkRole,
+            segment.sectionTitle,
+            segment.bbox
+          )
+        );
       } else {
         out.push({
           text: buf,
           pageNumber: segment.pageNumber,
           tokens: bufTokens,
           contentType: segment.contentType,
+          chunkRole: segment.chunkRole,
+          sectionTitle: segment.sectionTitle,
+          isHeadingStart: out.length === 0 ? segment.isHeadingStart : false,
           bbox: segment.bbox,
         });
       }
@@ -76,7 +251,15 @@ function splitLongSegment(segment: TextSegment, maxTokens: number): TextSegment[
     return out;
   }
 
-  return splitBySentences(segment.text, segment.pageNumber, maxTokens, segment.contentType, segment.bbox);
+  return splitBySentences(
+    segment.text,
+    segment.pageNumber,
+    maxTokens,
+    segment.contentType,
+    segment.chunkRole,
+    segment.sectionTitle,
+    segment.bbox
+  );
 }
 
 function splitBySentences(
@@ -84,6 +267,8 @@ function splitBySentences(
   pageNumber: number,
   maxTokens: number,
   contentType: ContentType,
+  chunkRole: ChunkRole,
+  sectionTitle?: string,
   bbox?: NormalizedBoundingBox
 ): TextSegment[] {
   const sentences = text.split(/(?<=[.?!;])\s+(?=[A-Z0-9(\[])/);
@@ -93,7 +278,15 @@ function splitBySentences(
   for (const sentence of sentences) {
     const candidate = buf ? `${buf} ${sentence}` : sentence;
     if (estimateTokenCount(candidate) > maxTokens && buf) {
-      out.push({ text: buf, pageNumber, tokens: estimateTokenCount(buf), contentType, bbox });
+      out.push({
+        text: buf,
+        pageNumber,
+        tokens: estimateTokenCount(buf),
+        contentType,
+        chunkRole,
+        sectionTitle,
+        bbox,
+      });
       buf = sentence;
     } else {
       buf = candidate;
@@ -107,17 +300,41 @@ function splitBySentences(
       for (const word of words) {
         const cand = wordBuf ? `${wordBuf} ${word}` : word;
         if (estimateTokenCount(cand) > maxTokens && wordBuf) {
-          out.push({ text: wordBuf, pageNumber, tokens: estimateTokenCount(wordBuf), contentType, bbox });
+          out.push({
+            text: wordBuf,
+            pageNumber,
+            tokens: estimateTokenCount(wordBuf),
+            contentType,
+            chunkRole,
+            sectionTitle,
+            bbox,
+          });
           wordBuf = word;
         } else {
           wordBuf = cand;
         }
       }
       if (wordBuf.trim()) {
-        out.push({ text: wordBuf, pageNumber, tokens: estimateTokenCount(wordBuf), contentType, bbox });
+        out.push({
+          text: wordBuf,
+          pageNumber,
+          tokens: estimateTokenCount(wordBuf),
+          contentType,
+          chunkRole,
+          sectionTitle,
+          bbox,
+        });
       }
     } else {
-      out.push({ text: buf, pageNumber, tokens: estimateTokenCount(buf), contentType, bbox });
+      out.push({
+        text: buf,
+        pageNumber,
+        tokens: estimateTokenCount(buf),
+        contentType,
+        chunkRole,
+        sectionTitle,
+        bbox,
+      });
     }
   }
 
@@ -192,28 +409,83 @@ export function chunkExtractedPages(
   const overlapTokens = Math.max(0, Math.min(Math.floor(targetTokens * 0.4), options.chunkOverlapTokens));
 
   const segments: TextSegment[] = [];
+  let rollingSectionTitle: string | undefined;
+  let seenFirstBodyChapter = false;
+  let enteredBackMatterIndex = false;
+
   for (const page of pages) {
     if (!page.text || !page.text.trim()) continue;
-    const rawParagraphs = page.text.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean);
+
+    // Extract running section hint from header line before stripping if present (e.g. "§1.1 | Heat transfer | 5")
+    const headerSecMatch = page.text.match(/^\s*§(\d+\.\d+(?:\.\d+)?)\s*\|\s*([^|\n]{3,50})\s*\|/m);
+    if (headerSecMatch) {
+      seenFirstBodyChapter = true;
+      rollingSectionTitle = `${headerSecMatch[1]} ${headerSecMatch[2].trim()}`;
+    }
+
+    const cleanedPageText = cleanPageRunningHeadersFooters(page.text);
+    if (!cleanedPageText) continue;
+
+    let pageRole = classifyChunkRole(cleanedPageText, page.pageNumber);
+    if (pageRole === 'index' && page.pageNumber > Math.max(30, pages.length * 0.7)) {
+      enteredBackMatterIndex = true;
+    } else if (enteredBackMatterIndex && page.pageNumber > Math.max(30, pages.length * 0.7)) {
+      pageRole = 'index';
+    }
+    // Keep pre-Chapter-1 early pages (Roman-numeral preface continuations, cover pages) in front_matter until Chapter 1 / Part I begins
+    const startsMainBodyHere =
+      /(?:^|\n)\s*(?:Part\s+[IVX]+\b|Chapter\s+1\b|1\.\s+[A-Z][a-zA-Z\s]{3,}|1\.1\s+[A-Z][a-zA-Z\s]{3,})/m.test(
+        cleanedPageText
+      );
+    if (startsMainBodyHere && pageRole !== 'toc' && pageRole !== 'index') {
+      seenFirstBodyChapter = true;
+      pageRole = 'body';
+    } else if (!seenFirstBodyChapter && page.pageNumber <= 14 && pageRole === 'body') {
+      pageRole = 'front_matter';
+    }
+
+    if (pageRole === 'toc') rollingSectionTitle = 'Table of Contents';
+    else if (pageRole === 'front_matter') rollingSectionTitle = 'Front Matter & Copyright';
+    else if (pageRole === 'index') rollingSectionTitle = 'Subject Index';
+
+    const rawParagraphs = cleanedPageText
+      .split(/\n{2,}/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+
     for (const para of rawParagraphs) {
+      const firstLine = para.split('\n')[0]?.trim() || '';
+      const heading = pageRole === 'body' ? detectSectionHeadingLine(firstLine) : undefined;
+      if (heading) {
+        rollingSectionTitle = heading;
+      }
+
       const pipeLines = para.split('\n').filter((l) => l.includes(' | ')).length;
       const contentType: ContentType =
         pipeLines >= 2 ? 'table' : /^(Figure|Fig\.?|Diagram)\s+\d+/i.test(para) ? 'figure_caption' : 'text';
+      const hasEquationOrDef =
+        /(?:\(\d+(?:\.\d+)*\)\s*$|=\s*[-∆∂∇∑]|eqn\.|Equation\s*\(\d+|^\s*where\s+[A-Za-z])/im.test(para);
+
       const bbox = findParagraphBbox(para, page);
       const seg: TextSegment = {
         text: para,
         pageNumber: page.pageNumber,
         tokens: estimateTokenCount(para),
         contentType,
+        chunkRole: pageRole,
+        sectionTitle: rollingSectionTitle,
+        isHeadingStart: Boolean(heading),
+        hasEquationOrDef,
         bbox,
       };
-      segments.push(...splitLongSegment(seg, targetTokens));
+      segments.push(...splitLongSegment(seg, contentType === 'table' ? Math.round(targetTokens * 1.25) : targetTokens));
     }
   }
 
   if (segments.length === 0) return [];
 
   const chunks: DocumentChunk[] = [];
+  const seenChunkFingerprints = new Set<string>();
   let currentSegments: TextSegment[] = [];
   let currentTokens = 0;
   let chunkIndex = 0;
@@ -223,17 +495,37 @@ export function chunkExtractedPages(
     const text = currentSegments.map((s) => s.text).join('\n\n').trim();
     if (!text) return;
 
+    const fingerprint = text.toLowerCase().replace(/\s+/g, ' ').trim();
+    if (seenChunkFingerprints.has(fingerprint)) return;
+    seenChunkFingerprints.add(fingerprint);
+
     const pageNumber = currentSegments[0].pageNumber;
     const pageEnd = currentSegments[currentSegments.length - 1].pageNumber;
     const id = `${docId}-chunk-${chunkIndex}`;
 
-    // Preserve specialized contentType if majority of chunk is table or figure caption
     const hasTable = currentSegments.some((s) => s.contentType === 'table');
     const contentType: ContentType = hasTable
       ? 'table'
       : currentSegments.every((s) => s.contentType === 'figure_caption')
       ? 'figure_caption'
       : 'text';
+
+    // Determine primary section title & chunkRole for this chunk
+    const roleCounts = new Map<ChunkRole, number>();
+    for (const s of currentSegments) {
+      roleCounts.set(s.chunkRole, (roleCounts.get(s.chunkRole) || 0) + s.tokens);
+    }
+    let chunkRole: ChunkRole = currentSegments[0].chunkRole;
+    let bestRoleToks = -1;
+    for (const [r, toks] of roleCounts.entries()) {
+      if (toks > bestRoleToks) {
+        bestRoleToks = toks;
+        chunkRole = r;
+      }
+    }
+    const sectionHeadingSeg =
+      currentSegments.find((s) => s.isHeadingStart && s.sectionTitle) ||
+      currentSegments.find((s) => s.sectionTitle);
 
     chunks.push({
       id,
@@ -243,6 +535,8 @@ export function chunkExtractedPages(
       pageEnd,
       chunkIndex,
       contentType,
+      chunkRole,
+      sectionTitle: sectionHeadingSeg?.sectionTitle,
       text,
       tokenCount: estimateTokenCount(text),
       charCount: text.length,
@@ -252,24 +546,54 @@ export function chunkExtractedPages(
     chunkIndex += 1;
   };
 
-  for (const seg of segments) {
-    if (currentSegments.length > 0 && currentTokens + seg.tokens > targetTokens) {
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const prev = currentSegments[currentSegments.length - 1];
+
+    // 1. NEVER merge across document-role transitions (e.g. TOC/Front-Matter -> Chapter 1 body!)
+    const roleChanged = Boolean(prev && prev.chunkRole !== seg.chunkRole);
+
+    // 2. Break cleanly before any new Chapter/Section heading once current chunk has >= 45 tokens
+    const sectionBoundary = Boolean(
+      prev &&
+        seg.isHeadingStart &&
+        seg.chunkRole === 'body' &&
+        currentTokens >= 45
+    );
+
+    // 3. Keep equation + explanation or table blocks atomic up to 1.2x targetTokens
+    const keepTogether = Boolean(
+      prev &&
+        !roleChanged &&
+        (seg.contentType === 'table' || seg.hasEquationOrDef) &&
+        currentTokens + seg.tokens <= Math.round(targetTokens * 1.2)
+    );
+
+    const exceedsLimit = currentSegments.length > 0 && currentTokens + seg.tokens > targetTokens && !keepTogether;
+
+    if (roleChanged || sectionBoundary || exceedsLimit) {
       flushChunk();
 
-      const overlapSegs: TextSegment[] = [];
-      let overlapSum = 0;
-      for (let i = currentSegments.length - 1; i >= 0; i--) {
-        const candidate = currentSegments[i];
-        if (overlapSum + candidate.tokens > overlapTokens && overlapSegs.length > 0) {
-          break;
+      if (roleChanged || sectionBoundary) {
+        // Start clean without bleeding prior section/front-matter overlap into the new section
+        currentSegments = [];
+        currentTokens = 0;
+      } else {
+        const overlapSegs: TextSegment[] = [];
+        let overlapSum = 0;
+        for (let k = currentSegments.length - 1; k >= 0; k--) {
+          const candidate = currentSegments[k];
+          if (candidate.chunkRole !== seg.chunkRole) break;
+          if (overlapSum + candidate.tokens > overlapTokens && overlapSegs.length > 0) {
+            break;
+          }
+          overlapSegs.unshift(candidate);
+          overlapSum += candidate.tokens;
+          if (overlapSum >= overlapTokens) break;
         }
-        overlapSegs.unshift(candidate);
-        overlapSum += candidate.tokens;
-        if (overlapSum >= overlapTokens) break;
+        currentSegments = overlapSegs;
+        currentTokens = overlapSum;
       }
-
-      currentSegments = overlapSegs;
-      currentTokens = overlapSum;
     }
 
     currentSegments.push(seg);

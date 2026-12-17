@@ -225,11 +225,14 @@ export interface EngineeringDoc {
   metrics?: IndexingProgressMetrics;
 }
 
+export type ChunkRole = 'body' | 'front_matter' | 'toc' | 'index';
+
 export interface Citation {
   docId?: string;
   documentName: string;
   pageNumber: number;
   sectionOrPage: string;
+  sectionTitle?: string;
   figureNumber?: string;
   contentType: ContentType;
   excerpt: string;
@@ -291,6 +294,10 @@ export interface RetrievalDiagnostics {
       referencedPages: number[];
       referencedFigures: string[];
       needsVisualEvidence: boolean;
+      technicalSubject?: string;
+      expandedQuery?: string;
+      queryType?: string;
+      usedConversationContext?: boolean;
     };
     queryEmbedding: StageDiagnostic & {
       model: string;
@@ -328,7 +335,19 @@ export interface RetrievalDiagnostics {
     generation: StageDiagnostic & {
       model: string;
       imagesSentToVision: number;
+      fallbackUsed?: boolean;
     };
+    citationVerification?: StageDiagnostic & {
+      verifiedCount: number;
+      rejectedCount: number;
+    };
+  };
+  pipelineSummary?: {
+    extractionStatus: StageStatus;
+    chunkingStatus: StageStatus;
+    embeddingStatus: StageStatus;
+    retrievalMode: 'hybrid' | 'bm25_fallback' | 'vector_only';
+    fallbackReason?: string;
   };
   selectedChunks: Array<{
     chunkId: string;
@@ -337,6 +356,8 @@ export interface RetrievalDiagnostics {
     pageNumber: number;
     pageEnd: number;
     contentType: ContentType;
+    chunkRole?: ChunkRole;
+    sectionTitle?: string;
     figureNumber?: string;
     imageId?: string;
     assetUrl?: string;
@@ -367,7 +388,17 @@ export interface RAGResponse {
   citations: Citation[];
   keyParameters: KeyParameter[];
   confidenceScore: number;
+  confidenceBreakdown?: {
+    lexicalMatch: number;
+    vectorScore: number;
+    rerankQuality: number;
+    evidenceCoverage: number;
+    fallbackPenalty: number;
+  };
   informationFound: boolean;
+  retrievalMode?: 'hybrid' | 'bm25_fallback' | 'vector_only';
+  fallbackNotice?: string;
+  lowConfidenceWarning?: string;
   visualLimitations?: string;
   suggestedFollowUps: string[];
 }

@@ -849,7 +849,7 @@ app.post('/api/rag/bm25-search', (req, res) => {
 // Multimodal Hybrid RAG Query Endpoint
 app.post('/api/rag/query', async (req, res) => {
   try {
-    const { prompt, selectedDocIds, queryMode, retrievalConfig } = req.body || {};
+    const { prompt, selectedDocIds, queryMode, retrievalConfig, conversationHistory } = req.body || {};
     if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
       return res.status(400).json({ success: false, error: 'A non-empty query prompt is required.' });
     }
@@ -860,11 +860,24 @@ app.post('/api/rag/query', async (req, res) => {
         .json({ success: false, error: 'selectedDocIds must be an array of document IDs.' });
     }
 
+    const normalizedHistory = Array.isArray(conversationHistory)
+      ? conversationHistory
+          .filter(
+            (h) =>
+              h &&
+              (h.role === 'user' || h.role === 'assistant') &&
+              typeof h.text === 'string' &&
+              h.text.trim()
+          )
+          .slice(-6)
+      : undefined;
+
     const ragOutcome = await runHybridRAGQuery({
       prompt: prompt.trim(),
       selectedDocIds,
       queryMode,
       retrievalConfig,
+      conversationHistory: normalizedHistory,
     });
 
     lastQueryDiagnostics = ragOutcome.diagnostics;

@@ -158,6 +158,7 @@ export const SourceEvidencePanel: React.FC<SourceEvidencePanelProps> = ({
                     </div>
                     <div className="text-[11px] text-cyan-400 font-medium">
                       Page {cite.pageNumber}
+                      {cite.sectionTitle ? ` • ${cite.sectionTitle}` : ''}
                       {cite.figureNumber ? ` • ${cite.figureNumber}` : ''}
                     </div>
                   </div>

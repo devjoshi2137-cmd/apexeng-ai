@@ -404,6 +404,15 @@ export default function App() {
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     };
 
+    const conversationHistory = chatHistory
+      .filter((m) => m.type === 'user' || m.type === 'assistant')
+      .slice(-6)
+      .map((m) => ({
+        role: m.type as 'user' | 'assistant',
+        text: (m.type === 'user' ? m.prompt || '' : m.result?.answer || '').slice(0, 400),
+      }))
+      .filter((m) => m.text.trim().length > 0);
+
     setChatHistory((prev) => [...prev, userMsg]);
     if (!customPrompt) setPromptInput('');
 
@@ -416,6 +425,7 @@ export default function App() {
           selectedDocIds,
           queryMode,
           retrievalConfig,
+          conversationHistory,
         }),
       });
 
@@ -1108,13 +1118,21 @@ export default function App() {
                         <div className="bg-slate-900/90 border border-slate-800/90 rounded-2xl rounded-tl-sm p-5 max-w-4xl w-full shadow-xl space-y-4">
                           {msg.result && (
                             <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-800/80">
-                              <div className="flex items-center space-x-2">
-                                <span className="text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded bg-cyan-500/10 text-cyan-400 border border-cyan-500/20">
-                                  Multimodal Grounded Answer
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span
+                                  className={`text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded border ${
+                                    msg.result.retrievalMode === 'bm25_fallback'
+                                      ? 'bg-amber-500/10 text-amber-300 border-amber-500/25'
+                                      : 'bg-cyan-500/10 text-cyan-400 border-cyan-500/20'
+                                  }`}
+                                >
+                                  {msg.result.retrievalMode === 'bm25_fallback'
+                                    ? 'BM25 Fallback Answer'
+                                    : 'Hybrid RAG Grounded Answer'}
                                 </span>
                                 {!msg.result.informationFound && (
-                                  <span className="text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
-                                    Not Found in Selected Docs
+                                  <span className="text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded bg-red-500/15 text-red-300 border border-red-500/30">
+                                    Insufficient Evidence
                                   </span>
                                 )}
                               </div>
@@ -1124,13 +1142,25 @@ export default function App() {
                                   className={`font-mono font-semibold ${
                                     msg.result.confidenceScore >= 0.7
                                       ? 'text-emerald-400'
-                                      : msg.result.confidenceScore >= 0.4
+                                      : msg.result.confidenceScore >= 0.42
                                       ? 'text-amber-300'
                                       : 'text-red-400'
                                   }`}
                                 >
                                   {Math.round(msg.result.confidenceScore * 100)}%
                                 </span>
+                              </div>
+                            </div>
+                          )}
+
+                          {(msg.result?.fallbackNotice || msg.result?.lowConfidenceWarning) && (
+                            <div className="rounded-xl border border-amber-500/30 bg-amber-950/25 px-3 py-2 flex items-start space-x-2 text-[11px] text-amber-200/90">
+                              <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                              <div className="space-y-0.5">
+                                {msg.result.fallbackNotice && <div>{msg.result.fallbackNotice}</div>}
+                                {msg.result.lowConfidenceWarning && (
+                                  <div className="text-red-300">{msg.result.lowConfidenceWarning}</div>
+                                )}
                               </div>
                             </div>
                           )}

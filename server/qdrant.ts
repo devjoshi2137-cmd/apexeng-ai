@@ -1,7 +1,7 @@
 import { QdrantClient } from '@qdrant/js-client-rest';
 import { config } from './config.js';
 import { chunkIdToUuid } from './chunker.js';
-import type { ContentType, DocumentChunk, NormalizedBoundingBox, VectorCandidate } from './types.js';
+import type { ChunkRole, ContentType, DocumentChunk, NormalizedBoundingBox, VectorCandidate } from './types.js';
 
 export interface QdrantStatus {
   connected: boolean;
@@ -132,6 +132,8 @@ class QdrantVectorStore {
           pageEnd: chunk.pageEnd,
           chunkIndex: chunk.chunkIndex,
           contentType: chunk.contentType,
+          chunkRole: chunk.chunkRole || 'body',
+          sectionTitle: chunk.sectionTitle || null,
           text: chunk.text,
           tokenCount: chunk.tokenCount,
           imageId: chunk.imageId || null,
@@ -196,6 +198,8 @@ class QdrantVectorStore {
         pageNumber: Number(payload.pageNumber || 1),
         pageEnd: Number(payload.pageEnd || payload.pageNumber || 1),
         contentType: (payload.contentType as ContentType) || 'text',
+        chunkRole: (payload.chunkRole as ChunkRole) || undefined,
+        sectionTitle: payload.sectionTitle ? String(payload.sectionTitle) : undefined,
         text: String(payload.text || ''),
         score: Number((hit.score ?? 0).toFixed(6)),
         rank: idx + 1,
@@ -254,7 +258,7 @@ class QdrantVectorStore {
 
   async getStatus(): Promise<QdrantStatus> {
     const client = this.getClient();
-    const timeoutMs = 2500;
+    const timeoutMs = 5000;
     try {
       const collections = await Promise.race([
         client.getCollections(),

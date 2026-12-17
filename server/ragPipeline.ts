@@ -1,12 +1,14 @@
 import crypto from 'crypto';
 import { Type } from '@google/genai';
 import { bm25Index } from './bm25.js';
+import { classifyChunkRole, isTocLikeText } from './chunker.js';
 import { config } from './config.js';
 import { generateQueryEmbedding, getGeminiClient } from './embeddings.js';
 import { qdrantStore } from './qdrant.js';
 import { storage } from './storage.js';
 import type {
   BM25Candidate,
+  ChunkRole,
   Citation,
   ContentType,
   DocumentChunk,
@@ -18,9 +20,15 @@ import type {
   RAGResponse,
   RetrievalConfig,
   RetrievalDiagnostics,
+  StageStatus,
   VectorCandidate,
   VisualAsset,
 } from './types.js';
+
+export interface ConversationTurn {
+  role: 'user' | 'assistant';
+  text: string;
+}
 
 export function resolveRetrievalConfig(overrides?: Partial<RetrievalConfig>): RetrievalConfig {
   const clampInt = (val: unknown, min: number, max: number, fallback: number) => {
@@ -48,11 +56,22 @@ export function resolveRetrievalConfig(overrides?: Partial<RetrievalConfig>): Re
   };
 }
 
-function analyzeQueryIntent(query: string): {
+function analyzeQueryIntent(
+  query: string,
+  conversationHistory?: ConversationTurn[]
+): {
   intent: QueryIntent;
   referencedPages: number[];
   referencedFigures: string[];
   needsVisualEvidence: boolean;
+  technicalSubject: string;
+  expandedQuery: string;
+  queryType: string;
+  usedConversationContext: boolean;
+  wantsToc: boolean;
+  wantsFrontMatter: boolean;
+  wantsIndex: boolean;
+  wantsEquations: boolean;
 } {
   const pageMatches = Array.from(query.matchAll(/\b(?:page|pg\.?|p\.)\s*(\d+)\b/gi))
     .map((m) => parseInt(m[1], 10))
@@ -86,11 +105,85 @@ function analyzeQueryIntent(query: string): {
     pageMatches.length > 0 ||
     figMatches.length > 0;
 
+  const wantsToc = /\b(table of contents|contents list|chapter list|chapters|outline|syllabus)\b/i.test(lower);
+  const wantsFrontMatter = /\b(copyright|publisher|author|isbn|edition|preface|permission|license)\b/i.test(lower);
+  const wantsIndex = /\b(subject index|author index|index page)\b/i.test(lower);
+  const wantsEquations = /\b(equation|equations|formula|formulas|law|derive|derivation|calculate|relation)\b/i.test(
+    lower
+  );
+
+  let queryType = 'general';
+  if (wantsEquations) queryType = 'equations';
+  else if (/\b(difference|compare|versus|vs\.?|contrast)\b/i.test(lower)) queryType = 'comparison';
+  else if (/\b(assumption|assumptions|derive|derivation|proof|why)\b/i.test(lower)) queryType = 'derivation';
+  else if (/\b(what is|define|definition|explain|meaning|overview|concept)\b/i.test(lower)) queryType = 'definition';
+  else if (needsVisualEvidence) queryType = 'visual';
+
+  // Detect follow-up pronoun questions and pull technical terms from the previous turn
+  let usedConversationContext = false;
+  let followUpContext = '';
+  const looksLikeFollowUp =
+    /\b(it|its|that|this|these|those|above|previous|same|they|their|such)\b/i.test(lower) ||
+    query.trim().split(/\s+/).length <= 3;
+  if (conversationHistory && conversationHistory.length > 0 && looksLikeFollowUp) {
+    const recentUsers = conversationHistory
+      .filter((t) => t.role === 'user' && t.text.trim())
+      .slice(-2)
+      .map((t) => t.text.trim());
+    if (recentUsers.length > 0 && !recentUsers.some((u) => u.toLowerCase() === lower.trim())) {
+      followUpContext = recentUsers.join(' ');
+      usedConversationContext = true;
+    }
+  }
+
+  // Build technical subject & domain-grounded retrieval expansion (without altering original prompt for generation)
+  const expansions: string[] = [];
+  let technicalSubject = query.trim();
+
+  if (/\bheat\s+transfer\b/i.test(lower)) {
+    technicalSubject = 'Heat Transfer';
+    if (query.trim().split(/\s+/).length <= 4) {
+      expansions.push('definition thermal energy temperature difference conduction convection radiation modes rate');
+    }
+  }
+  if (/\bfourier\b/i.test(lower)) {
+    technicalSubject = "Fourier's Law of Heat Conduction";
+    expansions.push('fourier law thermal conductivity heat flux temperature gradient scalar form q = -k dT/dx');
+  }
+  if (/\bconduction\b/i.test(lower) && /\bconvection\b/i.test(lower) && /\bradiation\b/i.test(lower)) {
+    technicalSubject = 'Modes of Heat Transfer (Conduction, Convection & Radiation)';
+    expansions.push('modes of heat transfer solid fluid medium electromagnetic newton law stefan-boltzmann');
+  }
+  if (/\bheat\s+(?:conduction\s+)?equation\b/i.test(lower)) {
+    technicalSubject = 'Heat Conduction Equation & Assumptions';
+    expansions.push('heat conduction equation assumptions isotropic constant thermal conductivity differential Fourier first law');
+  }
+  if (/\b(?:steady|unsteady|transient)\b/i.test(lower)) {
+    technicalSubject = 'Steady-State vs. Transient (Unsteady) Heat Transfer';
+    expansions.push('steady state unsteady transient time-dependent variation thermal storage temperature distribution');
+  }
+  if (wantsEquations && /\bheat\s+transfer\b/i.test(lower)) {
+    expansions.push('Fourier law Newton cooling Stefan-Boltzmann heat flux thermal conductivity heat transfer coefficient');
+  }
+
+  const expandedParts = [query.trim()];
+  if (followUpContext) expandedParts.push(followUpContext);
+  if (expansions.length > 0) expandedParts.push(expansions.join(' '));
+  const expandedQuery = expandedParts.join(' ').trim();
+
   return {
     intent,
     referencedPages: Array.from(new Set(pageMatches)),
     referencedFigures: Array.from(new Set(figMatches)),
     needsVisualEvidence,
+    technicalSubject,
+    expandedQuery,
+    queryType,
+    usedConversationContext,
+    wantsToc,
+    wantsFrontMatter,
+    wantsIndex,
+    wantsEquations,
   };
 }
 
@@ -134,36 +227,117 @@ const GENERIC_QUERY_WORDS = new Set([
   'topic',
 ]);
 
-function isTocChunkText(text: string): boolean {
-  if (!text) return false;
-  // Detect both solid dot leaders (".... 274") and spaced dot leaders (". . . . . 274")
-  const solidDotLeaders = (text.match(/\.{4,}\s*\d*/g) || []).length;
-  const spacedDotLeaders = (text.match(/(?:\.\s+){4,}\.?\s*\d*/g) || []).length;
-  const totalDotLeaders = solidDotLeaders + spacedDotLeaders;
-  if (totalDotLeaders >= 2) return true;
+const isTocChunkText = isTocLikeText;
 
-  // Detect Roman/page header "Contents" plus spaced/solid TOC rows
-  if (/^\s*[ivxlcdm]+\s*(?:\||contents)\b/i.test(text) && (totalDotLeaders >= 1 || /\bcontents\b/i.test(text))) {
-    return true;
+function classifyCandidateRole(
+  chunk: DocumentChunk,
+  options: { wantsToc: boolean; wantsFrontMatter: boolean; wantsIndex: boolean }
+): { role: ChunkRole; excluded: boolean } {
+  const role = classifyChunkRole(chunk.text, chunk.pageNumber, chunk.chunkRole);
+  const excluded =
+    (role === 'toc' && !options.wantsToc) ||
+    (role === 'front_matter' && !options.wantsFrontMatter) ||
+    (role === 'index' && !options.wantsIndex);
+  return { role, excluded };
+}
+
+function computeCalibratedConfidence(params: {
+  query: string;
+  selectedCandidates: FusedCandidate[];
+  citationsCount: number;
+  usedVectorSearch: boolean;
+  usedReranker: boolean;
+  geminiGenerationSucceeded: boolean;
+  informationFound: boolean;
+  hasBodyEvidence: boolean;
+}): {
+  score: number;
+  breakdown: {
+    lexicalMatch: number;
+    vectorScore: number;
+    rerankQuality: number;
+    evidenceCoverage: number;
+    fallbackPenalty: number;
+  };
+} {
+  if (!params.informationFound || params.selectedCandidates.length === 0) {
+    return {
+      score: 0.12,
+      breakdown: {
+        lexicalMatch: 0,
+        vectorScore: 0,
+        rerankQuality: 0,
+        evidenceCoverage: 0,
+        fallbackPenalty: 0.2,
+      },
+    };
   }
 
-  // Detect dense chapter/section listing lines ending in page numbers (typical extracted TOC without dots)
-  const lines = text
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  if (lines.length >= 4) {
-    const tocLikeLines = lines.filter((l) =>
-      /^(?:\d+(?:\.\d+)+|[IVXLCDM]+)\s+[A-Za-z].{3,70}\s+\d{1,4}$/.test(l)
-    ).length;
-    if (tocLikeLines >= 3) return true;
+  const sigTerms = extractQueryTopicSignals(params.query).topicTerms;
+  const combinedBodyText = params.selectedCandidates
+    .slice(0, 4)
+    .map((c) => `${c.chunk.sectionTitle || ''} ${c.chunk.text}`.toLowerCase())
+    .join(' ');
+
+  let termHits = 0;
+  for (const t of sigTerms) {
+    if (combinedBodyText.includes(t)) termHits++;
   }
+  const termCoverageRatio = sigTerms.length > 0 ? termHits / sigTerms.length : 0.7;
+  const lexicalMatch = Number((termCoverageRatio * 0.35).toFixed(3));
 
-  // Single-line dense TOC concatenation (many "1.2.3 Title . . 45" segments)
-  const numberedEntries = (text.match(/\b\d+\.\d+(?:\.\d+)?\s+[A-Z][a-zA-Z\s-]{3,40}\s*(?:\.\s*){2,}\d+/g) || []).length;
-  if (numberedEntries >= 2) return true;
+  const topVector = Math.max(0, ...params.selectedCandidates.map((c) => c.vectorScore || 0));
+  const vectorScore = params.usedVectorSearch ? Number((Math.min(1, topVector) * 0.25).toFixed(3)) : 0;
 
-  return false;
+  const rerankScores = params.selectedCandidates
+    .slice(0, 3)
+    .map((c) => c.rerankScore ?? 0)
+    .filter((s) => s > 0);
+  const avgRerank =
+    rerankScores.length > 0 ? rerankScores.reduce((a, b) => a + b, 0) / rerankScores.length : 0;
+  const rerankQuality = params.usedReranker ? Number((avgRerank * 0.3).toFixed(3)) : 0;
+
+  const distinctPages = new Set(params.selectedCandidates.map((c) => `${c.chunk.docId}:${c.chunk.pageNumber}`)).size;
+  const citationFactor = Math.min(1, Math.max(params.citationsCount, 1) / 3);
+  const pageAgreementFactor = Math.min(1, distinctPages / 3);
+  const evidenceCoverage = Number(((0.6 * citationFactor + 0.4 * pageAgreementFactor) * 0.18).toFixed(3));
+
+  let fallbackPenalty = 0;
+  if (!params.usedVectorSearch) fallbackPenalty += 0.08;
+  if (!params.geminiGenerationSucceeded) fallbackPenalty += 0.08;
+  if (!params.hasBodyEvidence) fallbackPenalty += 0.45;
+  fallbackPenalty = Number(fallbackPenalty.toFixed(3));
+
+  const genericMeta = new Set(['section', 'chapter', 'table', 'figure', 'value', 'values', 'point', 'points', 'number', 'according']);
+  const rareAnchorTerms = sigTerms.filter((t) => t.length >= 6 && !genericMeta.has(t));
+  let rareMissedCount = 0;
+  for (const rt of rareAnchorTerms) {
+    if (!combinedBodyText.includes(rt)) rareMissedCount++;
+  }
+  const hasMissingKeySubject =
+    rareAnchorTerms.length > 0 && rareMissedCount / rareAnchorTerms.length >= 0.45;
+
+  // If no dense vectors & no reranker ran, lexical BM25 base can reach ~0.68-0.78 when body term coverage is strong
+  const bm25RankStrength =
+    !params.usedVectorSearch && !params.usedReranker && termCoverageRatio >= 0.5 && !hasMissingKeySubject
+      ? Math.min(0.28, (params.selectedCandidates[0]?.bm25Score ?? 0) > 1.0 ? 0.26 : 0.16)
+      : 0;
+
+  let raw = lexicalMatch + vectorScore + rerankQuality + evidenceCoverage + bm25RankStrength - fallbackPenalty;
+  if (!params.hasBodyEvidence || termCoverageRatio < 0.5 || hasMissingKeySubject) {
+    raw = Math.min(raw, hasMissingKeySubject || termCoverageRatio < 0.35 ? 0.24 : 0.34);
+  }
+  const score = Number(Math.max(0.05, Math.min(0.97, raw)).toFixed(2));
+  return {
+    score,
+    breakdown: {
+      lexicalMatch,
+      vectorScore,
+      rerankQuality,
+      evidenceCoverage,
+      fallbackPenalty,
+    },
+  };
 }
 
 function extractQueryTopicSignals(query: string): {
@@ -517,6 +691,7 @@ export async function runHybridRAGQuery(params: {
   selectedDocIds?: string[];
   queryMode?: string;
   retrievalConfig?: Partial<RetrievalConfig>;
+  conversationHistory?: ConversationTurn[];
 }): Promise<{
   result: RAGResponse;
   diagnostics: RetrievalDiagnostics;
@@ -542,10 +717,21 @@ export async function runHybridRAGQuery(params: {
       d.multimodalStatus === 'pending'
   );
 
-  // Stage 1: Query Understanding
+  // Stage 1: Query Understanding & Expansion
   const quStart = Date.now();
-  const qu = analyzeQueryIntent(params.prompt);
+  const qu = analyzeQueryIntent(params.prompt, params.conversationHistory);
   const quLatency = Date.now() - quStart;
+
+  const extractionStatus: StageStatus =
+    targetDocs.length === 0 ? 'skipped' : targetDocs.every((d) => d.pageCount > 0) ? 'success' : 'failed';
+  const chunkingStatus: StageStatus =
+    targetDocs.length === 0 ? 'skipped' : targetDocs.some((d) => d.chunkCount > 0) ? 'success' : 'failed';
+  const embeddingStatus: StageStatus =
+    targetDocs.length === 0
+      ? 'skipped'
+      : targetDocs.some((d) => d.embeddedChunkCount > 0)
+        ? 'success'
+        : 'skipped';
 
   const diagnostics: RetrievalDiagnostics = {
     queryId,
@@ -559,6 +745,12 @@ export async function runHybridRAGQuery(params: {
       retrievedOcrMatches: 0,
       finalEvidenceItems: 0,
     },
+    pipelineSummary: {
+      extractionStatus,
+      chunkingStatus,
+      embeddingStatus,
+      retrievalMode: 'bm25_fallback',
+    },
     stages: {
       queryUnderstanding: {
         status: 'success',
@@ -567,7 +759,15 @@ export async function runHybridRAGQuery(params: {
         referencedPages: qu.referencedPages,
         referencedFigures: qu.referencedFigures,
         needsVisualEvidence: qu.needsVisualEvidence,
-        details: {},
+        technicalSubject: qu.technicalSubject,
+        expandedQuery: qu.expandedQuery,
+        queryType: qu.queryType,
+        usedConversationContext: qu.usedConversationContext,
+        details: {
+          wantsEquations: qu.wantsEquations,
+          wantsToc: qu.wantsToc,
+          wantsFrontMatter: qu.wantsFrontMatter,
+        },
       },
       queryEmbedding: {
         status: 'skipped',
@@ -627,6 +827,14 @@ export async function runHybridRAGQuery(params: {
         latencyMs: 0,
         model: config.geminiModel,
         imagesSentToVision: 0,
+        fallbackUsed: false,
+        details: {},
+      },
+      citationVerification: {
+        status: 'skipped',
+        latencyMs: 0,
+        verifiedCount: 0,
+        rejectedCount: 0,
         details: {},
       },
     },
@@ -668,7 +876,7 @@ export async function runHybridRAGQuery(params: {
     };
   } else {
     try {
-      const emb = await generateQueryEmbedding(params.prompt);
+      const emb = await generateQueryEmbedding(qu.expandedQuery);
       queryVector = emb.vector;
       diagnostics.stages.queryEmbedding = {
         status: 'success',
@@ -692,13 +900,13 @@ export async function runHybridRAGQuery(params: {
     }
   }
 
-  // Stage 3: BM25 Retrieval
+  // Stage 3: BM25 Retrieval (using expanded query terms + higher pool for clean front-matter filtering)
   let bm25Candidates: BM25Candidate[] = [];
   const bm25Start = Date.now();
   try {
-    const bm25Res = bm25Index.search(params.prompt, {
+    const bm25Res = bm25Index.search(qu.expandedQuery, {
       docIds: activeDocIds,
-      topK: cfg.bm25TopK,
+      topK: Math.min(50, Math.max(cfg.bm25TopK * 2, 30)),
       k1: cfg.bm25K1,
       b: cfg.bm25B,
     });
@@ -803,12 +1011,13 @@ export async function runHybridRAGQuery(params: {
     );
   }
 
-  // Stage 5: Visual Asset, Explicit Page/Figure & Section-Heading Boost
+  // Stage 5: Visual Asset, Explicit Page/Figure & Body Section-Heading Boost
   const visStart = Date.now();
   const activeChunks = storage.getChunks(activeDocIds);
   const directVisualChunks: BM25Candidate[] = [];
-  const wantsToc = /\b(table of contents|contents|chapters|outline|syllabus|index)\b/i.test(params.prompt);
-  const topicSignals = extractQueryTopicSignals(params.prompt);
+  const wantsToc = qu.wantsToc;
+  const topicSignals = extractQueryTopicSignals(qu.expandedQuery);
+  const originalTopicSignals = extractQueryTopicSignals(params.prompt);
 
   if (qu.referencedPages.length > 0 || qu.referencedFigures.length > 0) {
     const refPagesSet = new Set(qu.referencedPages);
@@ -833,57 +1042,114 @@ export async function runHybridRAGQuery(params: {
     });
   }
 
-  // Exact Section-Heading & Multi-Term Topic Boost (ensures "1.2 Brief History" or "Newton's law of viscosity" finds real body sections first)
+  // Section-Heading, Equation & Multi-Term Topic Boost on BODY chunks ONLY (excludes Title/Copyright/Preface/TOC/Index!)
+  const isHomeworkOrReferencesChunk = (text: string): boolean => {
+    if (!text) return false;
+    const citationRefs = (text.match(/\[\d+\.\d+\]/g) || []).length;
+    if (citationRefs >= 4) return true;
+    const problemNumbers = (
+      text.match(/(?:^|\n)\s*\d+\.\d+\s+(?:Solve|Calculate|Find|Determine|Consider|Show\s+that|Verify|Estimate|Compute|Repeat|Rework|A\s+\w+)/gm) ||
+      []
+    ).length;
+    if (problemNumbers >= 2) return true;
+    if (/^\s*(?:Problems|References)\s*$/im.test(text) && (citationRefs >= 2 || problemNumbers >= 1)) return true;
+    return false;
+  };
   const boostedChunkScores = new Map<string, number>();
+  const roleOptions = {
+    wantsToc: qu.wantsToc,
+    wantsFrontMatter: qu.wantsFrontMatter,
+    wantsIndex: qu.wantsIndex,
+  };
+  const wantsProblemsOrRefs = /\b(problem|homework|exercise|reference|bibliography|citation)\b/i.test(params.prompt);
   if (
-    topicSignals.sectionRefs.length > 0 ||
-    topicSignals.topicPhrase.length >= 6 ||
-    topicSignals.topicTerms.length >= 2
+    originalTopicSignals.sectionRefs.length > 0 ||
+    originalTopicSignals.topicPhrase.length >= 4 ||
+    topicSignals.topicTerms.length >= 1
   ) {
     const headingHits: Array<{ chunk: DocumentChunk; matchStrength: number }> = [];
-    const significantTerms = topicSignals.topicTerms.filter((t) => !['law', 'equation', 'formula'].includes(t));
+    const primaryTerms = originalTopicSignals.topicTerms.filter(
+      (t) => !['law', 'equation', 'equations', 'formula', 'difference', 'between', 'behind', 'find', 'relevant'].includes(t)
+    );
+    const probeTerms = primaryTerms.length > 0 ? primaryTerms : originalTopicSignals.topicTerms;
+
     for (const c of activeChunks) {
-      if (!wantsToc && isTocChunkText(c.text)) continue;
+      const { role, excluded } = classifyCandidateRole(c, roleOptions);
+      if (excluded || role !== 'body') continue;
+      if (!wantsProblemsOrRefs && isHomeworkOrReferencesChunk(c.text)) continue;
+
       const lower = c.text.toLowerCase();
+      const secLower = (c.sectionTitle || '').toLowerCase();
       let strength = 0;
       let hasSectionMatch = false;
-      for (const sec of topicSignals.sectionRefs) {
+
+      for (const sec of originalTopicSignals.sectionRefs) {
         const secEsc = sec.replace(/\./g, '\\.');
-        if (new RegExp(`(?:^|\\s)${secEsc}\\s+[A-Za-z]`).test(c.text)) {
-          strength += 7;
+        if (new RegExp(`(?:^|\\s)${secEsc}\\s+[A-Za-z]`).test(c.text) || secLower.includes(sec)) {
+          strength += 8;
           hasSectionMatch = true;
         }
       }
-      if (topicSignals.topicPhrase.length >= 6 && lower.includes(topicSignals.topicPhrase)) {
-        strength += 5;
-      }
-      let matchedSigCount = 0;
-      for (const term of significantTerms) {
-        if (lower.includes(term)) {
-          matchedSigCount++;
-          strength += 2;
+
+      if (originalTopicSignals.topicPhrase.length >= 5) {
+        if (secLower.includes(originalTopicSignals.topicPhrase)) {
+          strength += 10;
+          hasSectionMatch = true;
+        }
+        const phraseEsc = originalTopicSignals.topicPhrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        if (new RegExp(`(?:^|\\n)\\s*(?:\\d+(?:\\.\\d+)*\\s+)?${phraseEsc}\\b`, 'i').test(c.text)) {
+          strength += 8;
+          hasSectionMatch = true;
+        } else if (lower.includes(originalTopicSignals.topicPhrase)) {
+          strength += 3;
         }
       }
-      const hasAllSigTerms = significantTerms.length >= 2 && matchedSigCount === significantTerms.length;
-      if (hasAllSigTerms) {
+
+      const queryWantsModes =
+        (params.prompt.toLowerCase().includes('conduction') &&
+          params.prompt.toLowerCase().includes('convection')) ||
+        /\bmodes?\s+of\s+heat\s+transfer\b/i.test(params.prompt);
+      if (
+        queryWantsModes &&
+        lower.includes('conduction') &&
+        lower.includes('convection') &&
+        lower.includes('radiation') &&
+        /modes of heat transfer|conduction.*convection.*radiation/i.test(c.text)
+      ) {
+        strength += secLower.includes('modes of heat transfer') ? 14 : 6;
+        hasSectionMatch = true;
+      }
+
+      let matchedPrimary = 0;
+      for (const term of probeTerms) {
+        if (lower.includes(term)) {
+          matchedPrimary++;
+          strength += secLower.includes(term) ? 3 : 2;
+        }
+      }
+      const hasAllPrimary = probeTerms.length >= 1 && matchedPrimary === probeTerms.length;
+      if (hasAllPrimary) strength += 3;
+
+      if (qu.wantsEquations && /(?:eqn\.|\(\d+\.\d+\)|=\s*[-∆∂∇∑]|q\s*=|Q\s*=)/i.test(c.text)) {
         strength += 4;
       }
+
       if (
-        (topicSignals.sectionRefs.length > 0 && hasSectionMatch) ||
-        (topicSignals.topicPhrase.length >= 6 && lower.includes(topicSignals.topicPhrase) && c.text.length >= 250) ||
-        (hasAllSigTerms && c.text.length >= 250)
+        (hasSectionMatch && c.text.length >= 150) ||
+        (hasAllPrimary && probeTerms.length >= 2 && c.text.length >= 250)
       ) {
         headingHits.push({ chunk: c, matchStrength: strength });
       }
     }
-    headingHits.sort((a, b) => b.matchStrength - a.matchStrength || a.chunk.chunkIndex - b.chunk.chunkIndex);
-    headingHits.slice(0, 6).forEach((hit, i) => {
-      boostedChunkScores.set(hit.chunk.id, Math.max(0.02, 0.08 - i * 0.01));
+
+    headingHits.sort((a, b) => b.matchStrength - a.matchStrength || a.chunk.pageNumber - b.chunk.pageNumber);
+    headingHits.slice(0, 8).forEach((hit, i) => {
+      boostedChunkScores.set(hit.chunk.id, Math.max(0.015, 0.065 - i * 0.007));
       const existingIdx = bm25Candidates.findIndex((b) => b.chunk.id === hit.chunk.id);
       if (existingIdx === -1 && !directVisualChunks.some((d) => d.chunk.id === hit.chunk.id)) {
         directVisualChunks.push({
           chunk: hit.chunk,
-          score: hit.matchStrength * 5,
+          score: hit.matchStrength * 2.5,
           rank: i + 1,
           matchedTerms: [],
         });
@@ -969,12 +1235,39 @@ export async function runHybridRAGQuery(params: {
     };
   }
 
-  // Exclude Table-of-Contents dot-leader/index chunks completely whenever real explanatory sections exist
-  if (!wantsToc && rrfOutcome.fused.length > 1) {
-    const nonToc = rrfOutcome.fused.filter((c) => !isTocChunkText(c.chunk.text));
-    if (nonToc.length > 0) {
-      rrfOutcome.fused = nonToc;
-    }
+  // Exclude Front Matter (Copyright/Title/Publisher/Preface), Table-of-Contents, Back-Matter Index, and Homework/Bibliography chunks whenever real explanatory BODY evidence exists
+  const totalFusedCount = rrfOutcome.fused.length;
+  const bodyOnlyCandidates = rrfOutcome.fused.filter((c) => !classifyCandidateRole(c.chunk, roleOptions).excluded);
+  const hasBodyEvidence = bodyOnlyCandidates.length > 0;
+  let excludedMetadataCount = 0;
+  if (hasBodyEvidence) {
+    excludedMetadataCount = totalFusedCount - bodyOnlyCandidates.length;
+    const explanatoryBody = !wantsProblemsOrRefs
+      ? bodyOnlyCandidates.filter((c) => !isHomeworkOrReferencesChunk(c.chunk.text))
+      : bodyOnlyCandidates;
+    rrfOutcome.fused = explanatoryBody.length > 0 ? explanatoryBody : bodyOnlyCandidates;
+  }
+  diagnostics.stages.rrfFusion.details = {
+    ...diagnostics.stages.rrfFusion.details,
+    excludedFrontMatterOrTocCount: excludedMetadataCount,
+  };
+
+  // Update pipeline retrieval mode accurately based on actual BM25 & Vector outcomes
+  const usedVectorSearch = diagnostics.stages.vectorRetrieval.status === 'success' && vectorCandidates.length > 0;
+  const usedBm25Search = diagnostics.stages.bm25Retrieval.status === 'success' && bm25Candidates.length > 0;
+  const retrievalMode: 'hybrid' | 'bm25_fallback' | 'vector_only' =
+    usedVectorSearch && usedBm25Search
+      ? 'hybrid'
+      : usedVectorSearch
+        ? 'vector_only'
+        : 'bm25_fallback';
+  const fallbackNotice =
+    retrievalMode === 'bm25_fallback'
+      ? `Vector search unavailable (${diagnostics.stages.vectorRetrieval.error || 'Qdrant offline'}) — running in BM25 lexical + section-aware fallback mode.`
+      : undefined;
+  if (diagnostics.pipelineSummary) {
+    diagnostics.pipelineSummary.retrievalMode = retrievalMode;
+    diagnostics.pipelineSummary.fallbackReason = fallbackNotice;
   }
 
   // Deduplicate heavily overlapping/near-identical text chunks from the same document before reranking
@@ -1067,6 +1360,8 @@ export async function runHybridRAGQuery(params: {
     pageNumber: c.chunk.pageNumber,
     pageEnd: c.chunk.pageEnd,
     contentType: c.chunk.contentType,
+    chunkRole: classifyChunkRole(c.chunk.text, c.chunk.pageNumber, c.chunk.chunkRole),
+    sectionTitle: c.chunk.sectionTitle,
     figureNumber: c.chunk.figureNumber,
     imageId: c.chunk.imageId,
     assetUrl: c.chunk.assetUrl,
@@ -1208,6 +1503,32 @@ export async function runHybridRAGQuery(params: {
     return { text: combined, pageEnd: reachedPageEnd };
   };
 
+  // If only non-body (copyright/TOC) chunks matched despite query NOT asking for metadata, report insufficient evidence cleanly
+  if (!hasBodyEvidence && !qu.wantsFrontMatter && !qu.wantsToc && !qu.wantsIndex) {
+    const msg =
+      'The uploaded documents do not contain sufficient evidence to answer this question. Matching segments were only found in front-matter/metadata or table-of-contents pages rather than technical textbook sections.';
+    diagnostics.totalLatencyMs = Date.now() - totalStart;
+    return {
+      result: {
+        answer: `## Insufficient Technical Evidence\n${msg}`,
+        equations: [],
+        citations: [],
+        keyParameters: [],
+        confidenceScore: 0.15,
+        informationFound: false,
+        retrievalMode,
+        fallbackNotice,
+        lowConfidenceWarning: msg,
+        suggestedFollowUps: [
+          'Rephrase with specific engineering terms or section numbers (e.g., "1.1 Heat transfer" or "Fourier\'s law")',
+          'Verify the complete technical PDF chapters are indexed',
+        ],
+      },
+      diagnostics,
+      documentsUsed: targetDocs.map((d) => ({ id: d.id, name: d.name })),
+    };
+  }
+
   // Stage 8: Multimodal Answer Generation
   const corpusContext = selectedCandidates
     .map((c, idx) => {
@@ -1221,7 +1542,7 @@ DOC_ID: ${c.chunk.docId}
 DOCUMENT: ${c.chunk.docName}
 PAGE_NUMBER: ${c.chunk.pageNumber}
 PAGE_LABEL: ${pageLabel}
-CONTENT_TYPE: ${c.chunk.contentType}
+${c.chunk.sectionTitle ? `SECTION_HEADING: ${c.chunk.sectionTitle}\n` : ''}CONTENT_TYPE: ${c.chunk.contentType}
 ${c.chunk.figureNumber ? `FIGURE_OR_TABLE: ${c.chunk.figureNumber}\n` : ''}${
         c.chunk.imageId ? `IMAGE_ID: ${c.chunk.imageId}\n` : ''
       }CHUNK_ID: ${c.chunk.id}
@@ -1230,31 +1551,40 @@ ${expanded.text}`;
     })
     .join('\n\n');
 
-  const systemInstruction = `You are ApexEng AI, a senior multimodal engineering document intelligence assistant.
-Query Mode: ${params.queryMode || 'Comprehensive Answer'}
+  const conversationSnippet =
+    qu.usedConversationContext && params.conversationHistory && params.conversationHistory.length > 0
+      ? `\nRECENT CONVERSATION CONTEXT (for resolving follow-up references):\n${params.conversationHistory
+          .slice(-4)
+          .map((t) => `${t.role.toUpperCase()}: ${t.text.slice(0, 300)}`)
+          .join('\n')}\n`
+      : '';
 
-RESPONSE CLARITY, DEPTH & SEPARATION OF THEORY VS EQUATIONS:
-- The user wants TRUE, THOROUGH, DETAILED THEORY retrieved directly from the uploaded PDFs — NOT just brief topic locations, teasers, or Table-of-Contents titles!
+  const systemInstruction = `You are ApexEng AI, a senior engineering document intelligence and RAG architect assistant.
+Query Mode: ${params.queryMode || 'Comprehensive Answer'}
+Detected Technical Subject: ${qu.technicalSubject}
+
+RESPONSE CLARITY, GROUNDING & SEPARATION OF THEORY VS EQUATIONS:
+- Answer the user's question thoroughly and directly using ONLY the technical EVIDENCE passages (and any attached diagram/page images).
+- NEVER copy, summarize, or repeat textbook title pages, author biographies, copyright statements, publisher notices, permission clauses, cataloging data, or preface book-outline summaries unless the user explicitly asked for publication metadata.
 - Structure "answer" strictly around **Detailed Theory & Conceptual Explanation** in clean Markdown:
   ## Theory & Direct Answer
-  (Provide a comprehensive, well-written, detailed explanation that fully teaches the topic from the retrieved EVIDENCE passages — including historical developments, key contributors/milestones, definitions, physical mechanisms, classifications, assumptions, boundary conditions, and practical significance whenever present in the PDF. Write multiple clear paragraphs for rich topics so nothing important from the evidence is omitted, citing exact pages cleanly like (Page 65) — do NOT wrap citations in literal asterisks like *(Page 65)*.)
+  (Provide a comprehensive, clear engineering explanation directly answering "${params.prompt}" from the retrieved textbook evidence — including physical mechanisms, definitions, distinctions, assumptions, and real textbook examples if present in evidence. Cite exact pages cleanly like (Page 17) — never wrap citations in literal asterisks like *(Page 17)*.)
 
   ### Detailed Concepts & Key Principles
-  - Thorough, distinct bullet points expanding all important concepts, sub-topics, material/fluid behaviors, engineering rationale, or steps present in the PDF evidence without repeating identical sentences.
-- Put ALL formulas/equations in the dedicated structured "equations" array (NOT buried inside theory paragraphs! If the topic is historical/conceptual with no equations in the evidence, return "equations": []):
-  - "name": concise equation name or number (e.g., "Fourier's Law of Heat Conduction" or "Equation (1.12)")
-  - "formula": clean, readable standalone formula notation (clean up broken PDF glyph spacing into readable math like "q = -k * (dT/dx)" without altering any variables or constants)
-  - "meaning": plain-English explanation of what the equation calculates and what each symbol/unit represents
+  - Clear, distinct bullet points expanding definitions, boundary conditions, assumptions, physical behavior, and engineering implications found in the PDF evidence without repeating identical sentences.
+  - Clearly label any brief bridging clarification that goes beyond verbatim evidence as "(General context)".
+- Put ALL relevant mathematical formulas/equations in the dedicated structured "equations" array (separate from theory prose! If no equation exists in evidence for a conceptual query, return "equations": []):
+  - "name": concise equation name or number (e.g., "Fourier's Law of Heat Conduction (1.8)")
+  - "formula": clean, readable standalone formula preserving exact symbols and constants (e.g., "q = -k * (dT/dx)" or "Q = h * A * (Tw - T∞)")
+  - "meaning": plain-English explanation of what the equation calculates AND every variable with its standard engineering units (e.g., "q: heat flux [W/m²], k: thermal conductivity [W/m·K], dT/dx: temperature gradient [K/m]")
   - "sourcePage": exact "Page N"
-- Extract important numerical specs, constants, limits, historical milestones, and key terms into "keyParameters".
+- Extract key constants, units, assumptions, and parameters into "keyParameters".
 - Provide 2-3 useful, domain-specific "suggestedFollowUps".
 
-STRICT GROUNDING & MULTIMODAL RULES:
-1. Answer EXCLUSIVELY using the provided text EVIDENCE passages AND any attached diagram/page images. Never fabricate values, standards, dates, names, figure numbers, or citations.
-2. When explaining diagrams, flowcharts, circuits, graphs, or tables, describe component relationships, flow directions, inputs/outputs, and readable values clearly, and explicitly distinguish observed PDF evidence from engineering interpretation.
-3. If a diagram, label, or axis value is blurry or unreadable, state that limitation explicitly in "visualLimitations" and in the answer—never guess unreadable numbers.
-4. If the evidence does NOT contain the requested information, state clearly that it was not found in the uploaded documents, set "informationFound": false, and keep "confidenceScore" <= 0.25.
-5. Every citation MUST use a real DOC_ID, DOCUMENT, PAGE_NUMBER, and CHUNK_ID from the provided EVIDENCE.`;
+STRICT GROUNDING RULES:
+1. Answer EXCLUSIVELY from retrieved EVIDENCE passages and attached images. Never fabricate facts, equations, units, figure numbers, or citations.
+2. If the evidence does NOT contain sufficient technical information to answer the question, state verbatim: "The uploaded documents do not contain sufficient evidence to answer this question.", set "informationFound": false, and keep "confidenceScore" <= 0.25.
+3. Every citation MUST use a real DOC_ID, DOCUMENT, PAGE_NUMBER, SECTION_TITLE, and CHUNK_ID from the provided EVIDENCE.`;
 
   const promptParts: Array<Record<string, unknown>> = [];
   for (const img of attachedImages) {
@@ -1269,7 +1599,7 @@ STRICT GROUNDING & MULTIMODAL RULES:
     });
   }
   promptParts.push({
-    text: `EVIDENCE PASSAGES:\n${corpusContext}\n\nUSER QUERY:\n${params.prompt}`,
+    text: `${conversationSnippet}EVIDENCE PASSAGES:\n${corpusContext}\n\nUSER QUERY:\n${params.prompt}`,
   });
 
   const genStart = Date.now();
@@ -1288,6 +1618,7 @@ STRICT GROUNDING & MULTIMODAL RULES:
           c.chunk.pageEnd > c.chunk.pageNumber
             ? `Pages ${c.chunk.pageNumber}-${c.chunk.pageEnd}`
             : `Page ${c.chunk.pageNumber}`,
+        sectionTitle: c.chunk.sectionTitle,
         figureNumber: asset?.figureNumber || c.chunk.figureNumber,
         contentType: c.chunk.contentType,
         excerpt: c.chunk.text.slice(0, 320).trim(),
@@ -1347,7 +1678,7 @@ STRICT GROUNDING & MULTIMODAL RULES:
 
     for (let idx = 0; idx < Math.min(4, selectedCandidates.length); idx++) {
       const c = selectedCandidates[idx];
-      if (!wantsToc && isTocChunkText(c.chunk.text) && selectedCandidates.some((x) => !isTocChunkText(x.chunk.text))) {
+      if (classifyCandidateRole(c.chunk, roleOptions).excluded && hasBodyEvidence) {
         continue;
       }
 
@@ -1491,26 +1822,69 @@ STRICT GROUNDING & MULTIMODAL RULES:
     };
   };
 
+  const usedReranker = diagnostics.stages.reranking.status === 'success';
+
   if (!config.geminiApiKey) {
     diagnostics.stages.generation = {
       status: 'skipped',
       latencyMs: 0,
       model: 'bm25-extractive-synthesis',
       imagesSentToVision: 0,
+      fallbackUsed: true,
       details: { mode: 'local-bm25-extractive' },
     };
-    diagnostics.totalLatencyMs = Date.now() - totalStart;
     const groundedCitations = buildGroundedCitationsFromSelected();
-    const synth = buildExtractiveSummaryResponse();
+    diagnostics.stages.citationVerification = {
+      status: groundedCitations.length > 0 ? 'success' : 'skipped',
+      latencyMs: 0,
+      verifiedCount: groundedCitations.length,
+      rejectedCount: 0,
+      details: { mode: 'direct-chunk-grounding' },
+    };
+    diagnostics.totalLatencyMs = Date.now() - totalStart;
+    const cal = computeCalibratedConfidence({
+      query: params.prompt,
+      selectedCandidates,
+      citationsCount: groundedCitations.length,
+      usedVectorSearch,
+      usedReranker: false,
+      geminiGenerationSucceeded: false,
+      informationFound: selectedCandidates.length > 0 && hasBodyEvidence,
+      hasBodyEvidence,
+    });
+    const synth =
+      cal.score < 0.28
+        ? {
+            answer:
+              '## Insufficient Technical Evidence\nThe uploaded documents do not contain sufficient evidence to answer this question. Specific technical terms in your query were not substantiated in the indexed textbook chapters.',
+            equations: [],
+            keyParameters: [],
+            followUps: [
+              'Check whether the target material, standard, or topic is covered in the selected PDF(s)',
+              'Rephrase your question using terminology from the textbook sections',
+            ],
+          }
+        : buildExtractiveSummaryResponse(
+            'GEMINI_API_KEY not configured on server — displaying grounded textbook evidence directly.'
+          );
+    const combinedFallback = [fallbackNotice, 'Gemini synthesis skipped (API key missing).'].filter(Boolean).join(' ');
+    const lowConfidenceWarning =
+      cal.score < 0.42
+        ? 'Low retrieval confidence: verify citations or refine your engineering query.'
+        : undefined;
 
     return {
       result: {
         answer: synth.answer,
         equations: synth.equations,
-        informationFound: selectedCandidates.length > 0,
-        citations: groundedCitations,
+        informationFound: selectedCandidates.length > 0 && cal.score >= 0.28,
+        citations: cal.score >= 0.28 ? groundedCitations : [],
         keyParameters: synth.keyParameters,
-        confidenceScore: Math.min(0.82, Number((0.45 + selectedCandidates.length * 0.05).toFixed(2))),
+        confidenceScore: cal.score,
+        confidenceBreakdown: cal.breakdown,
+        retrievalMode,
+        fallbackNotice: combinedFallback,
+        lowConfidenceWarning,
         suggestedFollowUps: synth.followUps,
       },
       diagnostics,
@@ -1554,6 +1928,7 @@ STRICT GROUNDING & MULTIMODAL RULES:
                   documentName: { type: Type.STRING },
                   pageNumber: { type: Type.INTEGER },
                   sectionOrPage: { type: Type.STRING },
+                  sectionTitle: { type: Type.STRING },
                   figureNumber: { type: Type.STRING },
                   contentType: { type: Type.STRING },
                   excerpt: { type: Type.STRING },
@@ -1597,6 +1972,7 @@ STRICT GROUNDING & MULTIMODAL RULES:
       latencyMs: Date.now() - genStart,
       model: genRes.modelUsed,
       imagesSentToVision: attachedImages.length,
+      fallbackUsed: false,
       details: {
         evidenceChunksProvided: selectedCandidates.length,
         queryMode: params.queryMode || 'Comprehensive Answer',
@@ -1608,6 +1984,7 @@ STRICT GROUNDING & MULTIMODAL RULES:
     const docByName = new Map(targetDocs.map((d) => [d.name, d]));
 
     const validCitations: Citation[] = [];
+    let rejectedCitationsCount = 0;
     for (const cite of rawParsed.citations || []) {
       const matchedCandidate = cite.chunkId ? chunkById.get(cite.chunkId) : undefined;
       const matchedDoc =
@@ -1615,7 +1992,10 @@ STRICT GROUNDING & MULTIMODAL RULES:
         (matchedCandidate && targetDocs.find((d) => d.id === matchedCandidate.chunk.docId)) ||
         docByName.get(cite.documentName);
 
-      if (!matchedDoc && !matchedCandidate) continue;
+      if (!matchedDoc && !matchedCandidate) {
+        rejectedCitationsCount++;
+        continue;
+      }
 
       const docId = matchedDoc?.id || matchedCandidate!.chunk.docId;
       const pageNumber =
@@ -1639,6 +2019,7 @@ STRICT GROUNDING & MULTIMODAL RULES:
         documentName: matchedDoc?.name || matchedCandidate?.chunk.docName || cite.documentName,
         pageNumber,
         sectionOrPage: cite.sectionOrPage || `Page ${pageNumber}`,
+        sectionTitle: matchedCandidate?.chunk.sectionTitle || cite.sectionTitle,
         figureNumber: asset?.figureNumber || matchedCandidate?.chunk.figureNumber || cite.figureNumber,
         contentType,
         excerpt: cite.excerpt || matchedCandidate?.chunk.text.slice(0, 220) || '',
@@ -1661,8 +2042,38 @@ STRICT GROUNDING & MULTIMODAL RULES:
       });
     }
 
-    const rawConf = typeof rawParsed.confidenceScore === 'number' ? rawParsed.confidenceScore : 0.5;
-    const clampedConf = Math.max(0, Math.min(1, rawConf));
+    // Ensure at least top grounded body citations exist when informationFound=true and model returned empty citations
+    if (Boolean(rawParsed.informationFound) && validCitations.length === 0 && selectedCandidates.length > 0) {
+      validCitations.push(...buildGroundedCitationsFromSelected().slice(0, 3));
+    }
+
+    diagnostics.stages.citationVerification = {
+      status: validCitations.length > 0 ? 'success' : 'skipped',
+      latencyMs: 0,
+      verifiedCount: validCitations.length,
+      rejectedCount: rejectedCitationsCount,
+      details: { totalProvidedByModel: (rawParsed.citations || []).length },
+    };
+
+    const cal = computeCalibratedConfidence({
+      query: params.prompt,
+      selectedCandidates,
+      citationsCount: validCitations.length,
+      usedVectorSearch,
+      usedReranker,
+      geminiGenerationSucceeded: true,
+      informationFound: Boolean(rawParsed.informationFound),
+      hasBodyEvidence,
+    });
+    const modelConf = typeof rawParsed.confidenceScore === 'number' ? rawParsed.confidenceScore : cal.score;
+    const blendedConf = Boolean(rawParsed.informationFound)
+      ? Number(Math.max(0.1, Math.min(0.98, 0.7 * cal.score + 0.3 * Math.max(0, Math.min(1, modelConf)))).toFixed(2))
+      : Math.min(0.25, cal.score);
+
+    const lowConfidenceWarning =
+      !rawParsed.informationFound || blendedConf < 0.42
+        ? 'Insufficient or low-confidence textbook evidence for parts of this query. Review cited pages carefully.'
+        : undefined;
 
     diagnostics.totalLatencyMs = Date.now() - totalStart;
 
@@ -1686,7 +2097,11 @@ STRICT GROUNDING & MULTIMODAL RULES:
         visualLimitations: combinedLimitations,
         citations: validCitations,
         keyParameters: Array.isArray(rawParsed.keyParameters) ? rawParsed.keyParameters : [],
-        confidenceScore: Number(clampedConf.toFixed(2)),
+        confidenceScore: blendedConf,
+        confidenceBreakdown: cal.breakdown,
+        retrievalMode,
+        fallbackNotice,
+        lowConfidenceWarning,
         suggestedFollowUps: Array.isArray(rawParsed.suggestedFollowUps)
           ? rawParsed.suggestedFollowUps.slice(0, 4)
           : [],
@@ -1701,21 +2116,49 @@ STRICT GROUNDING & MULTIMODAL RULES:
       latencyMs: Date.now() - genStart,
       model: preferredGenModel,
       imagesSentToVision: attachedImages.length,
+      fallbackUsed: true,
       error: msg,
       details: {},
     };
     diagnostics.totalLatencyMs = Date.now() - totalStart;
     if (selectedCandidates.length > 0) {
       const groundedCitations = buildGroundedCitationsFromSelected();
-      const synth = buildExtractiveSummaryResponse();
+      diagnostics.stages.citationVerification = {
+        status: groundedCitations.length > 0 ? 'success' : 'skipped',
+        latencyMs: 0,
+        verifiedCount: groundedCitations.length,
+        rejectedCount: 0,
+        details: { mode: 'extractive-fallback-grounding' },
+      };
+      const synth = buildExtractiveSummaryResponse(
+        `Gemini synthesis fell back to grounded extractive evidence (${msg}).`
+      );
+      const cal = computeCalibratedConfidence({
+        query: params.prompt,
+        selectedCandidates,
+        citationsCount: groundedCitations.length,
+        usedVectorSearch,
+        usedReranker,
+        geminiGenerationSucceeded: false,
+        informationFound: hasBodyEvidence,
+        hasBodyEvidence,
+      });
+      const combinedFallback = [fallbackNotice, `Gemini synthesis fallback active (${msg}).`]
+        .filter(Boolean)
+        .join(' ');
       return {
         result: {
           answer: synth.answer,
           equations: synth.equations,
-          informationFound: true,
+          informationFound: hasBodyEvidence && cal.score >= 0.25,
           citations: groundedCitations,
           keyParameters: synth.keyParameters,
-          confidenceScore: Math.min(0.8, Number((0.45 + selectedCandidates.length * 0.05).toFixed(2))),
+          confidenceScore: cal.score,
+          confidenceBreakdown: cal.breakdown,
+          retrievalMode,
+          fallbackNotice: combinedFallback,
+          lowConfidenceWarning:
+            cal.score < 0.42 ? 'Low confidence fallback output — verify directly in cited PDF pages.' : undefined,
           suggestedFollowUps: synth.followUps,
         },
         diagnostics,

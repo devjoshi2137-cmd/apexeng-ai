@@ -54,7 +54,7 @@ export const DiagnosticsPanel: React.FC<DiagnosticsPanelProps> = ({
   onJumpToCitation,
 }) => {
   const [expanded, setExpanded] = useState(false);
-  const { stages, selectedChunks, totalLatencyMs, configUsed, counts } = diagnostics;
+  const { stages, selectedChunks, totalLatencyMs, configUsed, counts, pipelineSummary } = diagnostics;
 
   return (
     <div className="rounded-xl border border-slate-800 bg-slate-950/90 overflow-hidden">
@@ -95,6 +95,40 @@ export const DiagnosticsPanel: React.FC<DiagnosticsPanelProps> = ({
 
       {expanded && (
         <div className="p-3.5 border-t border-slate-800 space-y-4">
+          {pipelineSummary && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-slate-900/90 border border-slate-800 text-[10px]">
+              <div className="flex flex-wrap items-center gap-3 text-slate-300">
+                <span>
+                  PDF Extraction:{' '}
+                  <strong className={pipelineSummary.extractionStatus === 'success' ? 'text-emerald-400' : 'text-amber-300'}>
+                    {pipelineSummary.extractionStatus.toUpperCase()}
+                  </strong>
+                </span>
+                <span>
+                  Chunking:{' '}
+                  <strong className={pipelineSummary.chunkingStatus === 'success' ? 'text-emerald-400' : 'text-amber-300'}>
+                    {pipelineSummary.chunkingStatus.toUpperCase()}
+                  </strong>
+                </span>
+                <span>
+                  Stored Embeddings:{' '}
+                  <strong className={pipelineSummary.embeddingStatus === 'success' ? 'text-emerald-400' : 'text-amber-300'}>
+                    {pipelineSummary.embeddingStatus === 'success' ? 'READY' : 'PENDING / SKIPPED'}
+                  </strong>
+                </span>
+              </div>
+              <span
+                className={`px-2 py-0.5 rounded font-semibold uppercase ${
+                  pipelineSummary.retrievalMode === 'hybrid'
+                    ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                    : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                }`}
+              >
+                {pipelineSummary.retrievalMode === 'hybrid' ? 'Hybrid BM25 + Vector' : 'BM25 Fallback Mode'}
+              </span>
+            </div>
+          )}
+
           {/* Summary Counters */}
           <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center">
             <div className="p-2 rounded-lg bg-slate-900 border border-slate-800">
@@ -131,11 +165,19 @@ export const DiagnosticsPanel: React.FC<DiagnosticsPanelProps> = ({
                   <StatusBadge status={stages.queryUnderstanding.status} />
                 </div>
                 <div className="text-[10px] text-slate-400 space-y-0.5">
-                  <div>Intent: {stages.queryUnderstanding.intent}</div>
                   <div>
-                    Refs: {stages.queryUnderstanding.referencedPages.length} pg,{' '}
+                    Subject: {stages.queryUnderstanding.technicalSubject || stages.queryUnderstanding.intent}
+                  </div>
+                  <div>
+                    Type: {stages.queryUnderstanding.queryType || stages.queryUnderstanding.intent} • Refs:{' '}
+                    {stages.queryUnderstanding.referencedPages.length} pg,{' '}
                     {stages.queryUnderstanding.referencedFigures.length} fig
                   </div>
+                  {stages.queryUnderstanding.expandedQuery && (
+                    <div className="text-slate-500 truncate" title={stages.queryUnderstanding.expandedQuery}>
+                      Expanded: {stages.queryUnderstanding.expandedQuery}
+                    </div>
+                  )}
                 </div>
               </div>
             )}
@@ -283,9 +325,29 @@ export const DiagnosticsPanel: React.FC<DiagnosticsPanelProps> = ({
                 <div>Model: {stages.generation.model}</div>
                 <div>
                   {stages.generation.latencyMs} ms • {stages.generation.imagesSentToVision ?? 0} img(s)
+                  {stages.generation.fallbackUsed ? ' (Fallback)' : ''}
                 </div>
+                {stages.generation.error && (
+                  <div className="text-amber-400 break-words">{stages.generation.error}</div>
+                )}
               </div>
             </div>
+
+            {stages.citationVerification && (
+              <div className="p-2.5 rounded-lg bg-slate-900/80 border border-slate-800 space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-medium text-slate-200 flex items-center space-x-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-cyan-400" />
+                    <span>10. Citation Verification</span>
+                  </span>
+                  <StatusBadge status={stages.citationVerification.status} />
+                </div>
+                <div className="text-[10px] text-slate-400 space-y-0.5">
+                  <div>Verified: {stages.citationVerification.verifiedCount}</div>
+                  <div>Rejected ungrounded: {stages.citationVerification.rejectedCount}</div>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Final Selected Evidence Chunks */}

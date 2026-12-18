@@ -252,9 +252,20 @@ export interface EmbeddingResult {
   batchCount: number;
 }
 
+export function isRateLimitError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /429|RESOURCE_EXHAUSTED|rate[_\s-]?limit|quota/i.test(msg);
+}
+
 function isRetryableError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
-  return /429|rate|quota|503|502|500|timeout|ECONNRESET|ETIMEDOUT|temporarily unavailable/i.test(msg);
+  return /429|RESOURCE_EXHAUSTED|rate|quota|503|502|500|timeout|ECONNRESET|ETIMEDOUT|temporarily unavailable/i.test(msg);
+}
+
+function compactTextForEmbedding(text: string): string {
+  const cleaned = text.replace(/\s+/g, ' ').trim();
+  // Cap unusually dense oversized single chunk to ~16,000 chars (~4k tokens) to stay well within embedding limits
+  return cleaned.length > 16_000 ? cleaned.slice(0, 16_000) : cleaned || ' ';
 }
 
 async function sleep(ms: number) {
@@ -373,8 +384,9 @@ export async function generateDocumentEmbeddings(
     batchSize?: number;
     concurrency?: number;
     maxRetries?: number;
+    maxCharsPerBatch?: number;
     shouldCancel?: () => boolean;
-    onBatchCompleted?: (batchEntries: Array<{ chunkId: string; vector: number[] }>) => void;
+    onBatchCompleted?: (batchEntries: Array<{ chunkId: string; vector: number[] }>) => Promise<void> | void;
   }
 ): Promise<EmbeddingResult> {
   if (chunkTexts.length === 0) {
@@ -383,7 +395,8 @@ export async function generateDocumentEmbeddings(
 
   const chunkIds = options?.chunkIds || chunkTexts.map((_, i) => String(i));
   const existing = options?.existingEmbeddings || {};
-  const batchSize = Math.max(1, Math.min(100, options?.batchSize ?? config.embeddingBatchSize));
+  const batchSize = Math.max(1, Math.min(80, options?.batchSize ?? config.embeddingBatchSize));
+  const maxCharsPerBatch = Math.max(6000, options?.maxCharsPerBatch ?? 20_000);
   const concurrency = Math.max(1, Math.min(4, options?.concurrency ?? config.embeddingConcurrency));
   const maxRetries = options?.maxRetries ?? config.embeddingMaxRetries;
 
@@ -405,13 +418,50 @@ export async function generateDocumentEmbeddings(
   }
 
   if (missingIndices.length > 0) {
+    // Pack batches by BOTH chunk count AND character/token budget so Free-Tier 30k TPM isn't breached per batch
     const batches: number[][] = [];
-    for (let i = 0; i < missingIndices.length; i += batchSize) {
-      batches.push(missingIndices.slice(i, i + batchSize));
+    let currentBatch: number[] = [];
+    let currentChars = 0;
+    for (const idx of missingIndices) {
+      const compactedLen = compactTextForEmbedding(chunkTexts[idx]).length;
+      if (
+        currentBatch.length > 0 &&
+        (currentBatch.length >= batchSize || currentChars + compactedLen > maxCharsPerBatch)
+      ) {
+        batches.push(currentBatch);
+        currentBatch = [];
+        currentChars = 0;
+      }
+      currentBatch.push(idx);
+      currentChars += compactedLen;
+    }
+    if (currentBatch.length > 0) {
+      batches.push(currentBatch);
     }
 
     let cursor = 0;
     let batchCount = 0;
+    let adaptiveThrottled = false;
+    let throttleMutex: Promise<void> = Promise.resolve();
+
+    const runWithThrottleControl = async <T>(fn: () => Promise<T>): Promise<T> => {
+      if (!adaptiveThrottled) {
+        return fn();
+      }
+      // Serialize requests under adaptive TPM pacing once a 429 occurs
+      let release!: () => void;
+      const prev = throttleMutex;
+      throttleMutex = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      await prev;
+      try {
+        await sleep(1800);
+        return await fn();
+      } finally {
+        release();
+      }
+    };
 
     const worker = async () => {
       while (cursor < batches.length) {
@@ -420,13 +470,19 @@ export async function generateDocumentEmbeddings(
         }
         const batchIdx = cursor++;
         const idxs = batches[batchIdx];
-        const batchTexts = idxs.map((idx) => chunkTexts[idx].trim() || ' ');
-        const batchVectors = await embedBatchWithRetry(
-          batchTexts,
-          'RETRIEVAL_DOCUMENT',
-          docTitle,
-          maxRetries
-        );
+        const batchTexts = idxs.map((idx) => compactTextForEmbedding(chunkTexts[idx]));
+
+        let batchVectors: number[][];
+        try {
+          batchVectors = await runWithThrottleControl(() =>
+            embedBatchWithRetry(batchTexts, 'RETRIEVAL_DOCUMENT', docTitle, maxRetries)
+          );
+        } catch (err) {
+          if (isRateLimitError(err)) {
+            adaptiveThrottled = true;
+          }
+          throw err;
+        }
 
         const checkpointEntries: Array<{ chunkId: string; vector: number[] }> = [];
         for (let j = 0; j < idxs.length; j++) {
@@ -437,7 +493,9 @@ export async function generateDocumentEmbeddings(
 
         batchCount += 1;
         completed += idxs.length;
-        options?.onBatchCompleted?.(checkpointEntries);
+        if (options?.onBatchCompleted) {
+          await options.onBatchCompleted(checkpointEntries);
+        }
         onProgress?.(completed, chunkTexts.length);
 
         if (config.embeddingDelayMs > 0 && cursor < batches.length) {

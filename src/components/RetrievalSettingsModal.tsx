@@ -27,10 +27,10 @@ export const DEFAULT_PIPELINE_CONFIG: PipelinePerformanceConfig = {
   maxVisionAssetsPerDoc: 40,
   chunkSizeTokens: 850,
   chunkOverlapTokens: 175,
-  embeddingBatchSize: 36,
+  embeddingBatchSize: 24,
   embeddingConcurrency: 2,
-  retryAttempts: 3,
-  maxConcurrentJobs: 2,
+  retryAttempts: 4,
+  maxConcurrentJobs: 1,
 };
 
 interface RetrievalSettingsModalProps {

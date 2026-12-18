@@ -750,7 +750,11 @@ export default function App() {
                         )}
                         <span className="truncate">
                           {doc.textIndexed
-                            ? `Text Indexed (${doc.progress}%)`
+                            ? doc.textChunkCount > 0 &&
+                              doc.embeddedChunkCount > 0 &&
+                              doc.embeddedChunkCount < doc.textChunkCount
+                              ? `Search Ready (${doc.embeddedChunkCount}/${doc.textChunkCount} vecs)`
+                              : `Text Indexed (${doc.progress}%)`
                             : doc.stageErrors?.embeddingsGenerated
                               ? 'Embeddings Failed'
                               : `BM25 Ready (${doc.chunkCount})`}

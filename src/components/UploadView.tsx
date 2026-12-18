@@ -26,7 +26,7 @@ export const UploadView: React.FC<UploadViewProps> = ({
   const [category, setCategory] = useState('Engineering Specifications');
   const [summary, setSummary] = useState('');
   const [processingMode, setProcessingMode] = useState<ProcessingMode>(
-    pipelineConfig.processingMode || 'balanced'
+    pipelineConfig.processingMode || 'fast'
   );
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [isDragging, setIsDragging] = useState(false);

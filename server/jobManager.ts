@@ -27,9 +27,39 @@ class IndexingJobManager {
   private queue: string[] = [];
   private activeCount = 0;
   private emitter = new EventEmitter();
+  private continuationTimers = new Map<string, NodeJS.Timeout>();
 
   constructor() {
     this.emitter.setMaxListeners(50);
+  }
+
+  private clearContinuationTimer(docId: string) {
+    const existing = this.continuationTimers.get(docId);
+    if (existing) {
+      clearTimeout(existing);
+      this.continuationTimers.delete(docId);
+    }
+  }
+
+  scheduleContinuation(docId: string, delayMs: number, pipelineConfig?: Partial<PipelinePerformanceConfig>) {
+    this.clearContinuationTimer(docId);
+    const waitMs = Math.max(5_000, Math.min(90_000, Math.round(delayMs)));
+    const timer = setTimeout(() => {
+      this.continuationTimers.delete(docId);
+      const doc = storage.getDocumentById(docId);
+      if (!doc) return;
+      const alreadyActive = Array.from(this.jobs.values()).some(
+        (j) => j.docId === docId && (j.state === 'queued' || j.state === 'running')
+      );
+      if (alreadyActive) return;
+      try {
+        this.enqueue({ docId, mode: 'resume', pipelineConfig });
+      } catch (err) {
+        console.warn(`[JobManager] Failed scheduling vector continuation for ${docId}:`, err);
+      }
+    }, waitMs);
+    timer.unref?.();
+    this.continuationTimers.set(docId, timer);
   }
 
   enqueue(params: {
@@ -37,6 +67,7 @@ class IndexingJobManager {
     mode?: IndexingMode;
     pipelineConfig?: Partial<PipelinePerformanceConfig>;
   }): ProcessingJob {
+    this.clearContinuationTimer(params.docId);
     const doc = storage.getDocumentById(params.docId);
     if (!doc) {
       throw new Error(`Document "${params.docId}" not found.`);
@@ -135,6 +166,11 @@ class IndexingJobManager {
         mode: job.mode,
         pipelineConfig: job.pipelineConfig,
         shouldCancel: () => job.cancelRequested,
+        onScheduleContinuation: (delayMs) => {
+          if (!job.cancelRequested) {
+            this.scheduleContinuation(job.docId, delayMs, job.pipelineConfig);
+          }
+        },
         onProgressEvent: (updatedDoc) => {
           this.emitUpdate(job.jobId, updatedDoc);
         },
@@ -185,6 +221,7 @@ class IndexingJobManager {
   }
 
   cancelByDocId(docId: string): ProcessingJob | undefined {
+    this.clearContinuationTimer(docId);
     for (const job of Array.from(this.jobs.values()).reverse()) {
       if (job.docId === docId && (job.state === 'queued' || job.state === 'running')) {
         return this.cancelJob(job.jobId);

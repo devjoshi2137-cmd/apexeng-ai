@@ -125,25 +125,96 @@ function sanitizePineconeErrorMessage(err: unknown): string {
   return raw.replace(/pcsk_[A-Za-z0-9_-]{8,}/g, 'pcsk_***REDACTED***');
 }
 
+export interface PineconeSchemaInfo {
+  apiMode: 'vectors' | 'documents';
+  denseFieldName?: string;
+  integratedEmbedField?: string;
+  declaredStringFields: string[];
+  dimension?: number;
+  metric?: string;
+}
+
+export function extractPineconeSchemaInfo(schema: unknown): PineconeSchemaInfo {
+  if (!schema || typeof schema !== 'object' || !('fields' in schema)) {
+    return { apiMode: 'vectors', denseFieldName: '_values', declaredStringFields: [] };
+  }
+  const fields = (schema as { fields?: Record<string, unknown> }).fields;
+  if (!fields || typeof fields !== 'object') {
+    return { apiMode: 'vectors', denseFieldName: '_values', declaredStringFields: [] };
+  }
+
+  // Legacy/classic vectors-API index uses reserved `_values`
+  if (fields._values && typeof fields._values === 'object') {
+    const rec = fields._values as Record<string, unknown>;
+    return {
+      apiMode: 'vectors',
+      denseFieldName: '_values',
+      declaredStringFields: [],
+      dimension: typeof rec.dimension === 'number' ? rec.dimension : undefined,
+      metric: typeof rec.metric === 'string' && rec.metric ? rec.metric.toLowerCase() : undefined,
+    };
+  }
+
+  // Schema-based document index (Pinecone 2026-10+ Documents API)
+  let denseFieldName: string | undefined;
+  let integratedEmbedField: string | undefined;
+  let dimension: number | undefined;
+  let metric: string | undefined;
+  const declaredStringFields: string[] = [];
+
+  for (const [name, rawField] of Object.entries(fields)) {
+    if (!rawField || typeof rawField !== 'object') continue;
+    const rec = rawField as Record<string, unknown>;
+    const fType = typeof rec.type === 'string' ? rec.type : '';
+
+    if (fType === 'dense_vector' && !denseFieldName) {
+      denseFieldName = name;
+      dimension = typeof rec.dimension === 'number' ? rec.dimension : dimension;
+      metric = typeof rec.metric === 'string' && rec.metric ? rec.metric.toLowerCase() : metric;
+    } else if (fType === 'semantic_text') {
+      declaredStringFields.push(name);
+      if (!integratedEmbedField) integratedEmbedField = name;
+      dimension = dimension ?? (typeof rec.dimension === 'number' ? rec.dimension : undefined);
+      metric = metric ?? (typeof rec.metric === 'string' && rec.metric ? rec.metric.toLowerCase() : undefined);
+    } else if (fType === 'string') {
+      if (rec.fullTextSearch || rec.embed || rec.sparseEmbed || rec.storeText !== false) {
+        declaredStringFields.push(name);
+      }
+      if (rec.embed && !integratedEmbedField) {
+        integratedEmbedField = name;
+      }
+    }
+  }
+
+  return {
+    apiMode: 'documents',
+    denseFieldName,
+    integratedEmbedField,
+    declaredStringFields,
+    dimension,
+    metric,
+  };
+}
+
 export function extractPineconeDenseFieldInfo(schema: unknown): {
   dimension?: number;
   metric?: string;
 } {
-  if (!schema || typeof schema !== 'object' || !('fields' in schema)) return {};
-  const fields = (schema as { fields?: Record<string, unknown> }).fields;
-  const denseField = fields?._values;
-  if (!denseField || typeof denseField !== 'object') return {};
-  const rec = denseField as Record<string, unknown>;
-  const dimension = typeof rec.dimension === 'number' ? rec.dimension : undefined;
-  const metric = typeof rec.metric === 'string' && rec.metric ? rec.metric.toLowerCase() : undefined;
-  return { dimension, metric };
+  const info = extractPineconeSchemaInfo(schema);
+  return { dimension: info.dimension, metric: info.metric };
 }
 
 class PineconeVectorStore {
   private client: Pinecone | null = null;
   private clientKey: string = '';
   private verifiedSignature: string = '';
-  private resolvedHostCache: { indexName: string; host: string; dimension?: number; metric?: string } | null = null;
+  private resolvedHostCache: {
+    indexName: string;
+    host: string;
+    dimension?: number;
+    metric?: string;
+    schemaInfo: PineconeSchemaInfo;
+  } | null = null;
   private cachedStatus: { status: PineconeStatus; sig: string; expiresAt: number } | null = null;
 
   private getCredentialsError(): string | undefined {
@@ -188,12 +259,16 @@ class PineconeVectorStore {
     dimension?: number;
     metric?: string;
     ready?: boolean;
+    schemaInfo: PineconeSchemaInfo;
   }> {
     const explicitHost = normalizePineconeHost(config.pineconeHost);
     let describedDimension: number | undefined;
     let describedMetric: string | undefined;
     let describedReady: boolean | undefined;
     let describedHost = '';
+    let schemaInfo: PineconeSchemaInfo = this.resolvedHostCache?.indexName === config.pineconeIndexName
+      ? this.resolvedHostCache.schemaInfo
+      : { apiMode: 'vectors', denseFieldName: '_values', declaredStringFields: [] };
 
     if (config.pineconeIndexName) {
       try {
@@ -202,15 +277,16 @@ class PineconeVectorStore {
         );
         describedHost = normalizePineconeHost(model.host);
         describedReady = model.status?.ready;
-        const denseInfo = extractPineconeDenseFieldInfo(model.schema);
-        describedDimension = denseInfo.dimension;
-        describedMetric = denseInfo.metric;
+        schemaInfo = extractPineconeSchemaInfo(model.schema);
+        describedDimension = schemaInfo.dimension;
+        describedMetric = schemaInfo.metric;
         if (describedHost) {
           this.resolvedHostCache = {
             indexName: config.pineconeIndexName,
             host: describedHost,
             dimension: describedDimension,
             metric: describedMetric,
+            schemaInfo,
           };
         }
       } catch (descErr) {
@@ -233,7 +309,16 @@ class PineconeVectorStore {
       dimension: describedDimension,
       metric: describedMetric,
       ready: describedReady,
+      schemaInfo,
     };
+  }
+
+  private async ensureSchemaInfo(): Promise<PineconeSchemaInfo> {
+    if (this.resolvedHostCache && this.resolvedHostCache.indexName === config.pineconeIndexName) {
+      return this.resolvedHostCache.schemaInfo;
+    }
+    const target = await this.resolveTargetHost(this.getClient());
+    return target.schemaInfo;
   }
 
   private getTargetIndex(hostOverride?: string) {
@@ -433,6 +518,7 @@ class PineconeVectorStore {
     if (chunks.length === 0) return 0;
 
     await this.ensureCollection(embeddingMeta.dimensions);
+    let schemaInfo = await this.ensureSchemaInfo();
     const idx = this.getTargetIndex();
 
     const docId = chunks[0].docId;
@@ -458,29 +544,107 @@ class PineconeVectorStore {
 
     while (cursor < toUpsert.length) {
       const slice = toUpsert.slice(cursor, cursor + batchSize);
-      const records = slice.map(({ chunk, vector }) => ({
-        id: chunk.id,
-        values: vector,
-        metadata: this.buildChunkMetadata(chunk, embeddingMeta),
-      }));
+      if (schemaInfo.apiMode === 'documents') {
+        if (schemaInfo.denseFieldName) {
+          const denseField = schemaInfo.denseFieldName;
+          const documents = slice.map(({ chunk, vector }) => {
+            const md = this.buildChunkMetadata(chunk, embeddingMeta);
+            const docRec: Record<string, unknown> = {
+              _id: chunk.id,
+              [denseField]: vector,
+              ...md,
+            };
+            for (const sf of schemaInfo.declaredStringFields) {
+              if (docRec[sf] === undefined) {
+                docRec[sf] = md.text;
+              }
+            }
+            return docRec as { _id: string; [key: string]: any };
+          });
 
-      try {
-        await withPineconeRetry(`upsert(${records.length})`, () =>
-          withTimeout(
-            idx.upsert({
-              records,
-              namespace: config.pineconeNamespace || undefined,
-            }),
-            20_000,
-            'Pinecone upsert'
-          )
-        );
-      } catch (err) {
-        if (isPayloadLimitError(err) && slice.length > MIN_UPSERT_BATCH_SIZE) {
-          batchSize = Math.max(MIN_UPSERT_BATCH_SIZE, Math.floor(slice.length / 2));
-          continue;
+          try {
+            await withPineconeRetry(`documents.upsert(${documents.length})`, () =>
+              withTimeout(
+                idx.documents.upsert({ documents }),
+                20_000,
+                'Pinecone documents.upsert'
+              )
+            );
+          } catch (err) {
+            if (isPayloadLimitError(err) && slice.length > MIN_UPSERT_BATCH_SIZE) {
+              batchSize = Math.max(MIN_UPSERT_BATCH_SIZE, Math.floor(slice.length / 2));
+              continue;
+            }
+            throw new Error(`Pinecone document upsert failed: ${sanitizePineconeErrorMessage(err)}`);
+          }
+        } else if (schemaInfo.integratedEmbedField) {
+          const documents = slice.map(({ chunk }) => {
+            const md = this.buildChunkMetadata(chunk, embeddingMeta);
+            const docRec: Record<string, unknown> = {
+              _id: chunk.id,
+              ...md,
+            };
+            for (const sf of schemaInfo.declaredStringFields) {
+              if (docRec[sf] === undefined) {
+                docRec[sf] = md.text;
+              }
+            }
+            return docRec as { _id: string; [key: string]: any };
+          });
+
+          try {
+            await withPineconeRetry(`documents.upsert(${documents.length})`, () =>
+              withTimeout(
+                idx.documents.upsert({ documents }),
+                20_000,
+                'Pinecone documents.upsert'
+              )
+            );
+          } catch (err) {
+            if (isPayloadLimitError(err) && slice.length > MIN_UPSERT_BATCH_SIZE) {
+              batchSize = Math.max(MIN_UPSERT_BATCH_SIZE, Math.floor(slice.length / 2));
+              continue;
+            }
+            throw new Error(`Pinecone document upsert failed: ${sanitizePineconeErrorMessage(err)}`);
+          }
+        } else {
+          throw new Error(
+            `Pinecone index "${config.pineconeIndexName}" uses a document schema with no recognized dense_vector or embed field.`
+          );
         }
-        throw new Error(`Pinecone vector upsert failed: ${sanitizePineconeErrorMessage(err)}`);
+      } else {
+        const records = slice.map(({ chunk, vector }) => ({
+          id: chunk.id,
+          values: vector,
+          metadata: this.buildChunkMetadata(chunk, embeddingMeta),
+        }));
+
+        try {
+          await withPineconeRetry(`upsert(${records.length})`, () =>
+            withTimeout(
+              idx.upsert({
+                records,
+                namespace: config.pineconeNamespace || undefined,
+              }),
+              20_000,
+              'Pinecone upsert'
+            )
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          // Fallback auto-switch if host bypassed describe and returned document-schema error
+          if (/document schema|documents API/i.test(msg)) {
+            schemaInfo = await this.resolveTargetHost(this.getClient()).then((t) => t.schemaInfo);
+            if (schemaInfo.apiMode === 'documents') {
+              continue;
+            }
+          }
+          if (isPayloadLimitError(err) && slice.length > MIN_UPSERT_BATCH_SIZE) {
+            batchSize = Math.max(MIN_UPSERT_BATCH_SIZE, Math.floor(slice.length / 2));
+            continue;
+          }
+          throw new Error(`Pinecone vector upsert failed: ${sanitizePineconeErrorMessage(err)}`);
+        }
       }
 
       cursor += slice.length;
@@ -497,7 +661,7 @@ class PineconeVectorStore {
 
   async searchSimilar(
     queryVector: number[],
-    options: { docIds?: string[]; limit?: number; contentTypes?: ContentType[] } = {}
+    options: { docIds?: string[]; limit?: number; contentTypes?: ContentType[]; queryText?: string } = {}
   ): Promise<VectorCandidate[]> {
     if (!Array.isArray(queryVector) || queryVector.length !== config.geminiEmbeddingDim) {
       throw new Error(
@@ -506,6 +670,7 @@ class PineconeVectorStore {
     }
     const limit = Math.max(1, Math.min(100, options.limit ?? config.vectorTopK));
     await this.ensureCollection(queryVector.length);
+    const schemaInfo = await this.ensureSchemaInfo();
     const idx = this.getTargetIndex();
 
     const filter: Record<string, unknown> = {};
@@ -519,20 +684,6 @@ class PineconeVectorStore {
           : { $in: options.contentTypes };
     }
 
-    const response = await withPineconeRetry('query', () =>
-      withTimeout(
-        idx.query({
-          vector: queryVector,
-          topK: limit,
-          includeMetadata: true,
-          filter: Object.keys(filter).length > 0 ? filter : undefined,
-          namespace: config.pineconeNamespace || undefined,
-        }),
-        10_000,
-        'Pinecone query'
-      )
-    );
-
     const localChunkLookup = new Map<string, DocumentChunk>();
     if (options.docIds && options.docIds.length > 0) {
       for (const c of storage.getChunks(options.docIds)) {
@@ -540,10 +691,13 @@ class PineconeVectorStore {
       }
     }
 
-    const matches = response.matches || [];
-    return matches.map((hit, idxPos) => {
-      const md = (hit.metadata || {}) as Record<string, unknown>;
-      const chunkId = String(md.chunkId || hit.id);
+    const mapHit = (
+      id: string,
+      scoreVal: number | null | undefined,
+      md: Record<string, unknown>,
+      idxPos: number
+    ): VectorCandidate => {
+      const chunkId = String(md.chunkId || id);
       const localChunk = localChunkLookup.get(chunkId);
 
       let parsedBbox: NormalizedBoundingBox | undefined = localChunk?.bbox;
@@ -569,7 +723,7 @@ class PineconeVectorStore {
         chunkRole: (md.chunkRole as ChunkRole) || localChunk?.chunkRole,
         sectionTitle: md.sectionTitle ? String(md.sectionTitle) : localChunk?.sectionTitle,
         text: resolvedText,
-        score: Number((hit.score ?? 0).toFixed(6)),
+        score: Number((scoreVal ?? 0).toFixed(6)),
         rank: idxPos + 1,
         imageId: md.imageId ? String(md.imageId) : localChunk?.imageId,
         figureNumber: md.figureNumber ? String(md.figureNumber) : localChunk?.figureNumber,
@@ -577,7 +731,56 @@ class PineconeVectorStore {
         assetUrl: md.assetUrl ? String(md.assetUrl) : localChunk?.assetUrl,
         thumbUrl: md.thumbUrl ? String(md.thumbUrl) : localChunk?.thumbUrl,
       };
-    });
+    };
+
+    if (schemaInfo.apiMode === 'documents') {
+      const scoreClause = schemaInfo.denseFieldName
+        ? [{ type: 'dense_vector', field: schemaInfo.denseFieldName, values: queryVector }]
+        : schemaInfo.integratedEmbedField && options.queryText
+          ? [{ type: 'embed', field: schemaInfo.integratedEmbedField, query: options.queryText }]
+          : [];
+
+      if (scoreClause.length === 0) {
+        throw new Error(
+          `Pinecone document index "${config.pineconeIndexName}" has no dense_vector or embed query clause configured.`
+        );
+      }
+
+      const response = await withPineconeRetry('documents.search', () =>
+        withTimeout(
+          idx.documents.search({
+            scoreBy: scoreClause,
+            topK: limit,
+            includeFields: ['*'],
+            filter: Object.keys(filter).length > 0 ? filter : undefined,
+          }),
+          10_000,
+          'Pinecone documents.search'
+        )
+      );
+
+      return (response.matches || []).map((hit, idxPos) =>
+        mapHit(hit._id, hit._score, hit as Record<string, unknown>, idxPos)
+      );
+    }
+
+    const response = await withPineconeRetry('query', () =>
+      withTimeout(
+        idx.query({
+          vector: queryVector,
+          topK: limit,
+          includeMetadata: true,
+          filter: Object.keys(filter).length > 0 ? filter : undefined,
+          namespace: config.pineconeNamespace || undefined,
+        }),
+        10_000,
+        'Pinecone query'
+      )
+    );
+
+    return (response.matches || []).map((hit, idxPos) =>
+      mapHit(hit.id, hit.score, (hit.metadata || {}) as Record<string, unknown>, idxPos)
+    );
   }
 
   async deleteByDocId(docId: string): Promise<void> {
@@ -587,43 +790,81 @@ class PineconeVectorStore {
     try {
       const target = await this.resolveTargetHost(this.getClient());
       const idx = this.getTargetIndex(target.host);
-      try {
-        await withPineconeRetry('deleteMany(filter)', () =>
-          withTimeout(
-            idx.deleteMany({
-              filter: { docId: { $eq: docId } },
-              namespace: config.pineconeNamespace || undefined,
-            }),
-            10_000,
-            'Pinecone deleteMany'
-          )
-        );
-      } catch (filterErr) {
-        // Starter/serverless fallback if filter-based delete fails on a tier: list IDs by prefix and delete by IDs
-        let paginationToken: string | undefined;
-        const idsToDelete: string[] = [];
-        do {
-          const page = await idx.listPaginated({
-            prefix: `${docId}-`,
-            limit: 100,
-            paginationToken,
-            namespace: config.pineconeNamespace || undefined,
-          });
-          for (const v of page.vectors || []) {
-            if (v.id) idsToDelete.push(v.id);
-          }
-          paginationToken = page.pagination?.next;
-        } while (paginationToken);
 
-        if (idsToDelete.length > 0) {
-          for (let i = 0; i < idsToDelete.length; i += 1000) {
-            await idx.deleteMany({
-              ids: idsToDelete.slice(i, i + 1000),
+      if (target.schemaInfo.apiMode === 'documents') {
+        try {
+          await withPineconeRetry('documents.delete(filter)', () =>
+            withTimeout(
+              idx.documents.delete({
+                filter: { docId: { $eq: docId } },
+              }),
+              10_000,
+              'Pinecone documents.delete'
+            )
+          );
+        } catch (filterErr) {
+          let paginationToken: string | undefined;
+          const idsToDelete: string[] = [];
+          do {
+            const page = await idx.documents.list({
+              prefix: `${docId}-`,
+              limit: 100,
+              paginationToken,
+            });
+            for (const doc of page.documents || []) {
+              if (doc._id) idsToDelete.push(doc._id);
+            }
+            paginationToken = page.pagination?.next;
+          } while (paginationToken);
+
+          if (idsToDelete.length > 0) {
+            for (let i = 0; i < idsToDelete.length; i += 1000) {
+              await idx.documents.delete({
+                ids: idsToDelete.slice(i, i + 1000),
+              });
+            }
+          } else {
+            throw filterErr;
+          }
+        }
+      } else {
+        try {
+          await withPineconeRetry('deleteMany(filter)', () =>
+            withTimeout(
+              idx.deleteMany({
+                filter: { docId: { $eq: docId } },
+                namespace: config.pineconeNamespace || undefined,
+              }),
+              10_000,
+              'Pinecone deleteMany'
+            )
+          );
+        } catch (filterErr) {
+          let paginationToken: string | undefined;
+          const idsToDelete: string[] = [];
+          do {
+            const page = await idx.listPaginated({
+              prefix: `${docId}-`,
+              limit: 100,
+              paginationToken,
               namespace: config.pineconeNamespace || undefined,
             });
+            for (const v of page.vectors || []) {
+              if (v.id) idsToDelete.push(v.id);
+            }
+            paginationToken = page.pagination?.next;
+          } while (paginationToken);
+
+          if (idsToDelete.length > 0) {
+            for (let i = 0; i < idsToDelete.length; i += 1000) {
+              await idx.deleteMany({
+                ids: idsToDelete.slice(i, i + 1000),
+                namespace: config.pineconeNamespace || undefined,
+              });
+            }
+          } else {
+            throw filterErr;
           }
-        } else {
-          throw filterErr;
         }
       }
     } catch (err) {
@@ -639,6 +880,26 @@ class PineconeVectorStore {
     const idx = this.getTargetIndex(target.host);
     let total = 0;
     let paginationToken: string | undefined;
+
+    if (target.schemaInfo.apiMode === 'documents') {
+      do {
+        const page = await withPineconeRetry('documents.list(count)', () =>
+          withTimeout(
+            idx.documents.list({
+              prefix: `${docId}-`,
+              limit: 100,
+              paginationToken,
+            }),
+            8000,
+            'Pinecone documents.list'
+          )
+        );
+        total += (page.documents || []).length;
+        paginationToken = page.pagination?.next;
+      } while (paginationToken);
+      return total;
+    }
+
     do {
       const page = await withPineconeRetry('listPaginated(count)', () =>
         withTimeout(

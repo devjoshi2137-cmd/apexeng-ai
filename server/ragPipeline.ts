@@ -1083,6 +1083,7 @@ export async function runHybridRAGQuery(params: {
       vectorCandidates = await vectorSelection.store.searchSimilar(queryVector, {
         docIds: activeDocIds,
         limit: cfg.vectorTopK,
+        queryText: qu.expandedQuery,
       });
       if (vectorCandidates.length === 0) {
         diagnostics.stages.vectorRetrieval = {

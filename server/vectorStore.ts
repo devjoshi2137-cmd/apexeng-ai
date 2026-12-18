@@ -33,7 +33,7 @@ export interface VectorStoreAdapter {
   ) => Promise<number>;
   searchSimilar: (
     queryVector: number[],
-    options?: { docIds?: string[]; limit?: number; contentTypes?: ContentType[] }
+    options?: { docIds?: string[]; limit?: number; contentTypes?: ContentType[]; queryText?: string }
   ) => Promise<VectorCandidate[]>;
   deleteByDocId: (docId: string) => Promise<void>;
   countByDocId: (docId: string) => Promise<number>;

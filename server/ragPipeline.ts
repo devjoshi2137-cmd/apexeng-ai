@@ -550,7 +550,8 @@ let cachedWorkingGenModel: string | null = null;
 async function generateContentWithModelFallback(
   preferredModel: string,
   contents: unknown,
-  generationConfig: Record<string, unknown>
+  generationConfig: Record<string, unknown>,
+  timeoutOverrideMs?: number
 ): Promise<{ text: string; modelUsed: string }> {
   const ai = getGeminiClient();
   const activeDefaults = ['gemini-3.5-flash-lite', 'gemini-3-flash', 'gemini-2.5-flash'];
@@ -571,7 +572,7 @@ async function generateContentWithModelFallback(
     errorsByModel = [];
     for (const model of orderedCandidates) {
       try {
-        const timeoutMs = config.geminiTimeoutMs;
+        const timeoutMs = timeoutOverrideMs ?? config.geminiTimeoutMs;
         const response = await Promise.race([
           ai.models.generateContent({
             model,
@@ -592,16 +593,30 @@ async function generateContentWithModelFallback(
         const msg = err instanceof Error ? err.message : String(err);
         errorsByModel.push(`${model}: ${msg.slice(0, 180)}`);
 
-        // Some lightweight Gemini models reject `systemInstruction` ("Developer instruction is not enabled");
-        // retry immediately on the same model by folding systemInstruction into user content instead of failing.
-        if (/developer instruction is not enabled/i.test(msg) && generationConfig?.systemInstruction) {
+        // Some models reject `systemInstruction` or `responseMimeType: application/json`;
+        // retry immediately on the same model without those unsupported parameters.
+        if (
+          (/developer instruction is not enabled/i.test(msg) && generationConfig?.systemInstruction) ||
+          (/json mode is not enabled|response_mime_type|response_schema/i.test(msg) &&
+            (generationConfig?.responseMimeType || generationConfig?.responseSchema))
+        ) {
           try {
-            const sysText = String(generationConfig.systemInstruction);
             const strippedConfig = { ...generationConfig };
-            delete strippedConfig.systemInstruction;
-            const foldedContents = Array.isArray(contents)
-              ? [{ role: 'user', parts: [{ text: `INSTRUCTIONS:\n${sysText}\n\n` }, ...((contents[0]?.parts as Array<Record<string, unknown>>) || [])] }]
-              : `INSTRUCTIONS:\n${sysText}\n\n${String(contents)}`;
+            let foldedContents = contents;
+            if (/developer instruction is not enabled/i.test(msg) && strippedConfig.systemInstruction) {
+              const sysText = String(strippedConfig.systemInstruction);
+              delete strippedConfig.systemInstruction;
+              foldedContents = Array.isArray(contents)
+                ? [{ role: 'user', parts: [{ text: `INSTRUCTIONS:\n${sysText}\n\n` }, ...((contents[0]?.parts as Array<Record<string, unknown>>) || [])] }]
+                : `INSTRUCTIONS:\n${sysText}\n\n${String(contents)}`;
+            }
+            if (/json mode is not enabled|response_mime_type|response_schema/i.test(msg)) {
+              delete strippedConfig.responseMimeType;
+              delete strippedConfig.responseSchema;
+              if (typeof foldedContents === 'string') {
+                foldedContents = `${foldedContents}\n\nRespond ONLY with valid JSON (no markdown fences or commentary).`;
+              }
+            }
             const retryResp = await ai.models.generateContent({
               model,
               contents: foldedContents as never,
@@ -611,12 +626,12 @@ async function generateContentWithModelFallback(
             return { text: retryResp.text || '', modelUsed: model };
           } catch (innerErr) {
             const innerMsg = innerErr instanceof Error ? innerErr.message : String(innerErr);
-            errorsByModel.push(`${model}(folded): ${innerMsg.slice(0, 150)}`);
+            errorsByModel.push(`${model}(adapted): ${innerMsg.slice(0, 150)}`);
           }
         }
 
         const canFallback =
-          /404|not found|unsupported|does not exist|invalid model|429|RESOURCE_EXHAUSTED|503|504|DEADLINE_EXCEEDED|timed out|quota|developer instruction/i.test(
+          /404|not found|unsupported|does not exist|invalid model|429|RESOURCE_EXHAUSTED|503|504|DEADLINE_EXCEEDED|timed out|quota|developer instruction|json mode is not enabled/i.test(
             msg
           );
         if (!canFallback) {
@@ -638,6 +653,7 @@ async function generateContentWithModelFallback(
             shortName &&
             /gemini/i.test(shortName) &&
             /flash/i.test(shortName) &&
+            !/image|tts|robotics|audio|live|computer|custom|native/i.test(shortName) &&
             (actions.length === 0 || actions.includes('generateContent')) &&
             !orderedCandidates.includes(shortName)
           ) {
@@ -730,7 +746,7 @@ Return a JSON object containing scores for ALL ${pool.length} candidates.`;
       },
       required: ['rankings'],
     },
-  });
+  }, 16_000);
 
   const parsed = parseGeminiJsonSafely<{
     rankings?: Array<{ chunkId: string; relevanceScore: number; rationale: string }>;

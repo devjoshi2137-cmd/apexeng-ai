@@ -191,9 +191,25 @@ export async function checkGeminiStatus(forceProbe = false): Promise<GeminiStatu
   const isAuthErr = /api[_\s]?key|api_key_invalid|invalid.*key|unauthorized|permission_denied|401|403/i.test(
     combinedErr
   );
-  const isModelErr = /not found|404|unsupported|model.*not.*found|not_found|unexpected dimension/i.test(
-    combinedErr
-  );
+  const isTransientBusyErr =
+    /429|RESOURCE_EXHAUSTED|503|UNAVAILABLE|high demand|504|DEADLINE_EXCEEDED|timed out|quota|rate/i.test(
+      combinedErr
+    );
+  const isModelErr =
+    /not found|404|not_found|unexpected dimension/i.test(combinedErr) ||
+    (!isTransientBusyErr && /unsupported|model.*not.*found/i.test(combinedErr));
+
+  const prevReport =
+    cachedGeminiStatus && cachedGeminiStatus.keyUsed === config.geminiApiKey
+      ? cachedGeminiStatus.report
+      : undefined;
+  if (!embeddingAvailable && isTransientBusyErr && prevReport?.embeddingModelStatus.available) {
+    embeddingAvailable = true;
+    embeddingDimensions = prevReport.embeddingModelStatus.dimensions ?? config.geminiEmbeddingDim;
+  }
+  if (!visionAvailable && isTransientBusyErr && prevReport?.visionModelStatus.available) {
+    visionAvailable = true;
+  }
 
   // If auth wasn't rejected explicitly and at least one probe succeeded, auth is OK
   let authOk = (embeddingAvailable || visionAvailable) && !isAuthErr;
@@ -211,7 +227,7 @@ export async function checkGeminiStatus(forceProbe = false): Promise<GeminiStatu
   }
 
   const state: GeminiConnectionState =
-    embeddingAvailable && visionAvailable
+    (embeddingAvailable && visionAvailable) || (authOk && isTransientBusyErr && !isModelErr)
       ? 'CONNECTED'
       : isAuthErr || (!authOk && !isModelErr && combinedErr.includes('key'))
         ? 'KEY_INVALID'

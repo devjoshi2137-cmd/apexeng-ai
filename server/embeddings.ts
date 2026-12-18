@@ -289,7 +289,7 @@ function validateVector(vec: unknown, expectedDim: number, contextLabel: string)
   return vec as number[];
 }
 
-function parseRetryDelayMs(err: unknown): number | null {
+export function parseRetryDelayMs(err: unknown): number | null {
   const msg = err instanceof Error ? err.message : String(err);
   const mRetryIn = msg.match(/retry in\s+(\d+(?:\.\d+)?)s/i);
   if (mRetryIn) {
@@ -316,7 +316,8 @@ async function embedBatchWithRetry(
   texts: string[],
   taskType: 'RETRIEVAL_DOCUMENT' | 'RETRIEVAL_QUERY',
   title?: string,
-  maxRetries = config.embeddingMaxRetries
+  maxRetries = config.embeddingMaxRetries,
+  failFastOnQuotaCooldown = false
 ): Promise<number[][]> {
   const ai = getGeminiClient();
   const model = config.geminiEmbeddingModel;
@@ -357,6 +358,14 @@ async function embedBatchWithRetry(
       lastErr = err;
       if (attempt < maxRetries && isRetryableError(err)) {
         const parsedDelay = parseRetryDelayMs(err);
+        // When streaming bulk chunks with background continuation, don't stall the upload worker sleeping 20-80s on 429 cooldowns
+        if (
+          failFastOnQuotaCooldown &&
+          isRateLimitError(err) &&
+          ((parsedDelay !== null && parsedDelay > 4000) || attempt >= 1)
+        ) {
+          break;
+        }
         const backoff =
           parsedDelay ?? Math.min(20_000, 1000 * Math.pow(2, attempt) + Math.floor(Math.random() * 400));
         console.warn(`[Embeddings] Rate-limit/retryable error on attempt ${attempt + 1}, waiting ${backoff}ms`);
@@ -385,6 +394,7 @@ export async function generateDocumentEmbeddings(
     concurrency?: number;
     maxRetries?: number;
     maxCharsPerBatch?: number;
+    failFastOnQuotaCooldown?: boolean;
     shouldCancel?: () => boolean;
     onBatchCompleted?: (batchEntries: Array<{ chunkId: string; vector: number[] }>) => Promise<void> | void;
   }
@@ -475,7 +485,13 @@ export async function generateDocumentEmbeddings(
         let batchVectors: number[][];
         try {
           batchVectors = await runWithThrottleControl(() =>
-            embedBatchWithRetry(batchTexts, 'RETRIEVAL_DOCUMENT', docTitle, maxRetries)
+            embedBatchWithRetry(
+              batchTexts,
+              'RETRIEVAL_DOCUMENT',
+              docTitle,
+              maxRetries,
+              Boolean(options?.failFastOnQuotaCooldown)
+            )
           );
         } catch (err) {
           if (isRateLimitError(err)) {

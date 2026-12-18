@@ -186,7 +186,7 @@ export const UploadView: React.FC<UploadViewProps> = ({
                   {
                     id: 'fast',
                     title: 'Fast Indexing',
-                    desc: 'Text + BM25 + text vectors first; queues top 20 visuals in background.',
+                    desc: 'Text + BM25 + Pinecone vectors in seconds (auto-OCR & Vision only if PDF is scanned).',
                   },
                   {
                     id: 'balanced',

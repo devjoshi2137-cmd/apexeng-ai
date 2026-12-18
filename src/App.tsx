@@ -217,10 +217,14 @@ export default function App() {
 
   useEffect(() => {
     if (!hasProcessingDocs) return;
+    let tick = 0;
     const timer = setInterval(() => {
+      tick += 1;
       void fetchDocuments();
-      void fetchHealth();
-    }, 1200);
+      if (tick % 4 === 0) {
+        void fetchHealth();
+      }
+    }, 1000);
     return () => clearInterval(timer);
   }, [hasProcessingDocs]);
 
@@ -733,10 +737,28 @@ export default function App() {
 
                 <div className="mt-2 flex items-center justify-between text-[10px]">
                   {doc.status === 'indexed' && (
-                    <span className="inline-flex items-center space-x-1 text-emerald-400 font-medium">
-                      <CheckCircle2 className="w-3 h-3" />
-                      <span>Multimodal Ready ({doc.chunkCount})</span>
-                    </span>
+                    <div className="flex items-center justify-between w-full gap-2">
+                      <span className="inline-flex items-center space-x-1 text-emerald-400 font-medium truncate">
+                        <CheckCircle2 className="w-3 h-3 shrink-0" />
+                        <span className="truncate">
+                          {doc.multimodalStatus === 'skipped'
+                            ? `Search Ready (${doc.chunkCount})`
+                            : `Multimodal Ready (${doc.chunkCount})`}
+                        </span>
+                      </span>
+                      {doc.multimodalStatus === 'skipped' && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleReindexDoc(doc.id, 'retry_vision');
+                          }}
+                          className="text-cyan-400 hover:underline shrink-0"
+                        >
+                          Scan Visuals
+                        </button>
+                      )}
+                    </div>
                   )}
                   {doc.status === 'text_indexed' && (
                     <div className="flex items-center justify-between w-full gap-2">

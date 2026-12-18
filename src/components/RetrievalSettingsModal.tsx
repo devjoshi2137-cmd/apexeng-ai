@@ -24,7 +24,7 @@ export const DEFAULT_PIPELINE_CONFIG: PipelinePerformanceConfig = {
   highResRenderDpi: 180,
   maxImageDimension: 1600,
   visionConcurrency: 2,
-  maxVisionAssetsPerDoc: 40,
+  maxVisionAssetsPerDoc: 20,
   chunkSizeTokens: 850,
   chunkOverlapTokens: 175,
   embeddingBatchSize: 24,
@@ -115,7 +115,7 @@ export const RetrievalSettingsModal: React.FC<RetrievalSettingsModalProps> = ({
                 <div className="grid grid-cols-3 gap-2">
                   {(
                     [
-                      { id: 'fast', label: 'Fast Indexing', desc: 'Text first, 20 key visuals' },
+                      { id: 'fast', label: 'Fast Indexing', desc: 'Text + BM25 + vectors fast (auto-OCR if scanned)' },
                       { id: 'balanced', label: 'Balanced', desc: 'Text first, 40 visuals + OCR' },
                       { id: 'complete', label: 'Complete', desc: 'Full multimodal + all diagrams' },
                     ] as const

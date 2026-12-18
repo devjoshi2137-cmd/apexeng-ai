@@ -624,8 +624,8 @@ export async function extractPdfText(
       completedPages += 1;
     };
 
-    const BATCH = options?.skipOperatorScan ? 4 : 3;
-    const progressStep = Math.max(24, Math.ceil(pageCount / 10));
+    const BATCH = options?.skipOperatorScan ? 8 : 3;
+    const progressStep = Math.min(10, Math.max(4, Math.ceil(pageCount / 40)));
     let lastReportedCompleted = 0;
     for (let start = 1; start <= pageCount; start += BATCH) {
       if (options?.shouldCancel?.()) {

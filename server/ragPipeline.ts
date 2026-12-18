@@ -553,7 +553,7 @@ async function generateContentWithModelFallback(
   generationConfig: Record<string, unknown>
 ): Promise<{ text: string; modelUsed: string }> {
   const ai = getGeminiClient();
-  const activeDefaults = ['gemini-3.5-flash-lite', 'gemini-3-flash', 'gemini-2.5-flash', 'gemini-2.5-flash-lite'];
+  const activeDefaults = ['gemini-3.5-flash-lite', 'gemini-3-flash', 'gemini-2.5-flash'];
   const rawList = [
     ...(cachedWorkingGenModel ? [cachedWorkingGenModel] : []),
     preferredModel,
@@ -616,7 +616,7 @@ async function generateContentWithModelFallback(
         }
 
         const canFallback =
-          /404|not found|unsupported|does not exist|invalid model|429|RESOURCE_EXHAUSTED|503|quota|developer instruction/i.test(
+          /404|not found|unsupported|does not exist|invalid model|429|RESOURCE_EXHAUSTED|503|504|DEADLINE_EXCEEDED|timed out|quota|developer instruction/i.test(
             msg
           );
         if (!canFallback) {

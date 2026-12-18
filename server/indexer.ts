@@ -1,7 +1,7 @@
 import { bm25Index } from './bm25.js';
 import { buildVisualAndOcrChunks, chunkExtractedPages } from './chunker.js';
 import { config } from './config.js';
-import { generateDocumentEmbeddings, isRateLimitError } from './embeddings.js';
+import { generateDocumentEmbeddings, isRateLimitError, parseRetryDelayMs } from './embeddings.js';
 import { ocrEngine } from './ocr.js';
 import {
   detectVisualPagesFromPdf,
@@ -71,7 +71,10 @@ export function resolvePipelineConfig(
     highResRenderDpi: clampInt(overrides?.highResRenderDpi, 120, 300, config.highResRenderDpi),
     maxImageDimension: clampInt(overrides?.maxImageDimension, 640, 2400, config.maxImageDimension),
     visionConcurrency: clampInt(overrides?.visionConcurrency, 1, 4, config.visionConcurrency),
-    maxVisionAssetsPerDoc: clampInt(overrides?.maxVisionAssetsPerDoc, 0, 500, modeVisionCap),
+    maxVisionAssetsPerDoc:
+      processingMode === 'fast'
+        ? clampInt(overrides?.maxVisionAssetsPerDoc, 0, 20, 20)
+        : clampInt(overrides?.maxVisionAssetsPerDoc, 0, 500, modeVisionCap),
     chunkSizeTokens: clampInt(overrides?.chunkSizeTokens, 200, 2000, config.chunkSizeTokens),
     chunkOverlapTokens: clampInt(overrides?.chunkOverlapTokens, 0, 500, config.chunkOverlapTokens),
     embeddingBatchSize: clampInt(overrides?.embeddingBatchSize, 1, 64, config.embeddingBatchSize),
@@ -455,6 +458,13 @@ export async function processAndIndexDocument(
     resumedFromCheckpoint: resumed,
   };
 
+  const shouldRunVisualPhase = () =>
+    pCfg.enableVisualDetection &&
+    (pCfg.processingMode !== 'fast' ||
+      cp.isScannedPdf ||
+      mode === 'retry_vision' ||
+      mode === 'retry_failed_pages');
+
   const syncProgress = (
     status: DocumentStatus,
     stage: ProcessingStageName,
@@ -465,6 +475,7 @@ export async function processAndIndexDocument(
     currentStage = stage;
     const now = Date.now();
     const elapsedMs = now - startMs;
+    const effectiveCfg = { ...pCfg, enableVisualDetection: shouldRunVisualPhase() };
     metrics.stage = stage;
     metrics.stageLabel = STAGE_LABELS[stage];
     metrics.elapsedMs = elapsedMs;
@@ -479,7 +490,7 @@ export async function processAndIndexDocument(
       pipelineStatus: computePipelineStatus(
         status,
         cp,
-        pCfg,
+        effectiveCfg,
         vectorAvailable,
         activeVectorProvider
       ),
@@ -488,7 +499,7 @@ export async function processAndIndexDocument(
       textIndexed: metrics.textIndexed,
       bm25Indexed: metrics.bm25Indexed,
       vectorProvider: activeVectorProvider,
-      stageStatuses: computeStageStatuses(cp, pCfg, stage, vectorAvailable, activeVectorProvider),
+      stageStatuses: computeStageStatuses(cp, effectiveCfg, stage, vectorAvailable, activeVectorProvider),
       stageErrors: cp.stageErrors && Object.keys(cp.stageErrors).length > 0 ? { ...cp.stageErrors } : undefined,
       metrics: { ...metrics },
       ...extra,
@@ -510,12 +521,14 @@ export async function processAndIndexDocument(
     // PHASE A (TEXT-FIRST FAST PATH): EXTRACT TEXT -> CHUNKS -> BM25 -> EMBEDDINGS -> QDRANT
     // =========================================================================
 
-    // A1. Fast Text-Only Extraction (skips operator-list scan for maximum speed!)
-    let extractedPages: ExtractedPage[] | null = cp.extractionDone
-      ? storage.loadExtractedPagesCache<ExtractedPage[]>(docId)
-      : null;
+    // A1. Fast Text-Only Extraction (skips operator-list scan and skips reloading on resume when text chunking is already complete!)
+    const needExtractedPages = !cp.textChunkingDone || shouldRunVisualPhase();
+    let extractedPages: ExtractedPage[] | null =
+      needExtractedPages && cp.extractionDone
+        ? storage.loadExtractedPagesCache<ExtractedPage[]>(docId)
+        : null;
 
-    if (!extractedPages || !cp.extractionDone) {
+    if (needExtractedPages && (!extractedPages || !cp.extractionDone)) {
       const t0 = Date.now();
       syncProgress(
         'extracting',
@@ -550,7 +563,11 @@ export async function processAndIndexDocument(
       cp.isScannedPdf = extraction.ocrRequired;
       cp.timingsMs.textExtraction = Date.now() - t0;
 
-      storage.saveExtractedPagesCache(docId, extractedPages);
+      // Avoid writing a 15-25 MB line-bbox JSON cache during Fast Indexing on huge digital books (saves event-loop time);
+      // smaller PDFs and visual/scanned runs persist it immediately.
+      if (shouldRunVisualPhase() || extraction.pageCount <= 120) {
+        storage.saveExtractedPagesCache(docId, extractedPages);
+      }
       storage.saveCheckpoint(docId, cp);
     }
 
@@ -574,7 +591,7 @@ export async function processAndIndexDocument(
         { pageCount: cp.pageCount, pdfMetadata: cp.pdfMetadata, isScannedPdf: cp.isScannedPdf }
       );
 
-      textChunks = pCfg.enableTextExtraction
+      textChunks = pCfg.enableTextExtraction && extractedPages
         ? chunkExtractedPages(docId, existing.name, extractedPages, {
             chunkSizeTokens: pCfg.chunkSizeTokens,
             chunkOverlapTokens: pCfg.chunkOverlapTokens,
@@ -861,6 +878,7 @@ export async function processAndIndexDocument(
               batchSize: pCfg.embeddingBatchSize,
               concurrency: pCfg.embeddingConcurrency,
               maxRetries: pCfg.retryAttempts,
+              failFastOnQuotaCooldown: true,
               shouldCancel: options?.shouldCancel,
               onBatchCompleted: (batchEntries) => flushBatchToVectorStore(batchEntries),
             }
@@ -894,38 +912,42 @@ export async function processAndIndexDocument(
           const finalErr = upsertError || streamErr;
           const isVecErr = Boolean(upsertError);
 
-          // If Free-Tier 429 rate limit hit AFTER streaming useful vectors into Pinecone,
-          // keep the document Search Ready cleanly and auto-continue in the background!
-          if (!isVecErr && isRateLimitError(finalErr) && upsertedList.length > 0 && cp.textBm25Done) {
+          // If Free-Tier 429 rate limit hit during bulk embedding, keep BM25 + any streamed vectors Search Ready
+          // immediately and auto-continue remaining vectors in the background after quota cooldown!
+          if (!isVecErr && isRateLimitError(finalErr) && cp.textBm25Done) {
             if (cp.stageErrors) {
               delete cp.stageErrors.embeddingsGenerated;
               delete cp.stageErrors.qdrantIndexed;
             }
             cp.lastError = undefined;
-            metrics.textIndexed = true;
+            const hasVectors = upsertedList.length > 0;
+            metrics.textIndexed = hasVectors;
             metrics.vectorsStored = upsertedList.length;
             storage.saveCheckpoint(docId, cp);
 
-            options?.onScheduleContinuation?.(22_000);
-            const pctNow = Math.max(
-              35,
-              Math.min(95, Math.round(30 + (upsertedList.length / Math.max(1, denseTextTargetChunks.length)) * 65))
-            );
+            const cooldownMs = parseRetryDelayMs(finalErr) ?? 22_000;
+            const cooldownSec = Math.max(5, Math.round(cooldownMs / 1000));
+            options?.onScheduleContinuation?.(cooldownMs);
+            const pctNow = hasVectors
+              ? Math.max(35, Math.min(95, Math.round(30 + (upsertedList.length / Math.max(1, denseTextTargetChunks.length)) * 65)))
+              : 100;
             const pausedReadyDoc = syncProgress(
               'text_indexed',
               'completed',
               pctNow,
-              `Search Ready (${upsertedList.length}/${denseTextTargetChunks.length} vectors live in ${vectorProviderLabel} + full BM25). Remaining chunks queued cleanly after rate-limit cooldown.`,
+              hasVectors
+                ? `Search Ready (${upsertedList.length}/${denseTextTargetChunks.length} vectors live in ${vectorProviderLabel} + full BM25). Remaining chunks queued after ${cooldownSec}s cooldown.`
+                : `BM25 Search Ready (${textChunks.length} chunks). ${vectorProviderLabel} embeddings queued automatically after ${cooldownSec}s Gemini cooldown.`,
               {
-                textIndexed: true,
+                textIndexed: hasVectors,
                 bm25Indexed: true,
-                multimodalStatus: 'pending',
+                multimodalStatus: shouldRunVisualPhase() ? 'pending' : 'skipped',
                 chunkCount: textChunks.length,
                 textChunkCount: denseTextTargetChunks.length,
                 embeddedChunkCount: upsertedList.length,
                 embeddingModel: embedModelUsed,
                 embeddingDimensions: embedDimUsed,
-                vectorProvider: activeVectorProvider,
+                vectorProvider: hasVectors ? activeVectorProvider : 'none',
                 vectorIndexName: vectorSelection.status.indexOrCollection,
                 error: undefined,
                 lastErrorDetails: undefined,
@@ -988,17 +1010,18 @@ export async function processAndIndexDocument(
       metrics.embeddingsGenerated = upsertedList.length;
       metrics.vectorsStored = upsertedList.length;
 
+      const runVisualsNow = shouldRunVisualPhase();
       syncProgress(
-        pCfg.enableVisualDetection ? 'text_indexed' : 'indexed',
-        'text_indexed',
-        pCfg.enableVisualDetection ? 56 : 100,
-        pCfg.enableVisualDetection
+        runVisualsNow ? 'text_indexed' : 'indexed',
+        runVisualsNow ? 'text_indexed' : 'completed',
+        runVisualsNow ? 56 : 100,
+        runVisualsNow
           ? `Text Indexed & Searchable (${upsertedList.length} vectors in ${vectorProviderLabel} + ${textChunks.length} BM25 chunks). Running Phase 2 visual analysis...`
-          : `Text Indexed (${upsertedList.length} vectors in ${vectorProviderLabel} + BM25). Visual detection disabled.`,
+          : `Fast Indexed & Searchable (${upsertedList.length} ${vectorProviderLabel} vectors + ${textChunks.length} BM25 chunks).`,
         {
           textIndexed: true,
           bm25Indexed: true,
-          multimodalStatus: pCfg.enableVisualDetection ? 'processing' : 'skipped',
+          multimodalStatus: runVisualsNow ? 'processing' : 'skipped',
           embeddingModel: embedModelUsed,
           embeddingDimensions: embedDimUsed,
           embeddedChunkCount: upsertedList.length,
@@ -1018,14 +1041,14 @@ export async function processAndIndexDocument(
       }
     }
 
-    // If visual detection is disabled, we are done!
-    if (!pCfg.enableVisualDetection) {
+    // In Fast Indexing mode on digital PDFs (or when visual detection is disabled), complete immediately after Phase A!
+    if (!shouldRunVisualPhase() || !extractedPages) {
       metrics.multimodalComplete = false;
       const doneDoc = syncProgress(
         'indexed',
         'completed',
         100,
-        `Indexed ${textChunks.length} text chunks across ${cp.pageCount} page(s).`,
+        `Fast Indexed & Searchable (${textChunks.length} text chunks across ${cp.pageCount} page(s)).`,
         { multimodalStatus: 'skipped', textIndexed: true, bm25Indexed: true }
       );
       return doneDoc!;

@@ -87,7 +87,17 @@ class IndexingJobManager {
     };
 
     this.jobs.set(jobId, job);
-    this.queue.push(jobId);
+    // Prioritize fresh user uploads / manual actions ahead of background vector-continuation ('resume') waves
+    if (job.mode !== 'resume') {
+      const firstResumeIdx = this.queue.findIndex((queuedId) => this.jobs.get(queuedId)?.mode === 'resume');
+      if (firstResumeIdx >= 0) {
+        this.queue.splice(firstResumeIdx, 0, jobId);
+      } else {
+        this.queue.push(jobId);
+      }
+    } else {
+      this.queue.push(jobId);
+    }
 
     storage.updateDocument(doc.id, {
       jobId,

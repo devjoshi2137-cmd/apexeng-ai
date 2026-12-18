@@ -71,29 +71,37 @@ class IndexingJobManager {
   }
 
   private async pumpQueue() {
-    const maxConcurrent = config.maxConcurrentJobs;
-    while (this.activeCount < maxConcurrent && this.queue.length > 0) {
-      const nextJobId = this.queue.shift();
-      if (!nextJobId) break;
-      const job = this.jobs.get(nextJobId);
-      if (!job || job.cancelRequested) {
-        if (job) {
-          job.state = 'cancelled';
-          job.finishedAt = new Date().toISOString();
-          storage.updateDocument(job.docId, {
-            status: 'cancelled',
-            statusMessage: 'Cancelled before processing started.',
-          });
-          this.emitUpdate(job.jobId, storage.getDocumentById(job.docId));
+    try {
+      const maxConcurrent = config.maxConcurrentJobs;
+      while (this.activeCount < maxConcurrent && this.queue.length > 0) {
+        const nextJobId = this.queue.shift();
+        if (!nextJobId) break;
+        const job = this.jobs.get(nextJobId);
+        if (!job || job.cancelRequested) {
+          if (job) {
+            job.state = 'cancelled';
+            job.finishedAt = new Date().toISOString();
+            storage.updateDocument(job.docId, {
+              status: 'cancelled',
+              statusMessage: 'Cancelled before processing started.',
+            });
+            this.emitUpdate(job.jobId, storage.getDocumentById(job.docId));
+          }
+          continue;
         }
-        continue;
-      }
 
-      this.activeCount += 1;
-      void this.runJob(job).finally(() => {
-        this.activeCount -= 1;
-        void this.pumpQueue();
-      });
+        this.activeCount += 1;
+        void this.runJob(job)
+          .catch((err) => {
+            console.error(`[JobManager] Unhandled error in job ${job.jobId}:`, err);
+          })
+          .finally(() => {
+            this.activeCount = Math.max(0, this.activeCount - 1);
+            void this.pumpQueue();
+          });
+      }
+    } catch (err) {
+      console.error('[JobManager] Queue pump error:', err);
     }
   }
 
@@ -101,49 +109,63 @@ class IndexingJobManager {
     job.state = 'running';
     job.startedAt = new Date().toISOString();
 
-    const doc = storage.getDocumentById(job.docId);
-    if (!doc) {
-      job.state = 'failed';
-      job.finishedAt = new Date().toISOString();
-      return;
-    }
+    try {
+      const doc = storage.getDocumentById(job.docId);
+      if (!doc) {
+        job.state = 'failed';
+        job.finishedAt = new Date().toISOString();
+        return;
+      }
 
-    const pdfBuffer = storage.readPdfBuffer(doc.storedFileName);
-    if (!pdfBuffer) {
-      job.state = 'failed';
-      job.finishedAt = new Date().toISOString();
-      storage.updateDocument(doc.id, {
-        status: 'failed',
-        error: 'Stored PDF binary missing on disk.',
-        statusMessage: 'Indexing failed: stored PDF binary missing on disk.',
+      let pdfBuffer: Buffer | null = storage.readPdfBuffer(doc.storedFileName);
+      if (!pdfBuffer) {
+        job.state = 'failed';
+        job.finishedAt = new Date().toISOString();
+        storage.updateDocument(doc.id, {
+          status: 'failed',
+          error: 'Stored PDF binary missing on disk.',
+          statusMessage: 'Indexing failed: stored PDF binary missing on disk.',
+        });
+        this.emitUpdate(job.jobId, storage.getDocumentById(doc.id));
+        return;
+      }
+
+      const resultDoc = await processAndIndexDocument(job.docId, pdfBuffer, {
+        jobId: job.jobId,
+        mode: job.mode,
+        pipelineConfig: job.pipelineConfig,
+        shouldCancel: () => job.cancelRequested,
+        onProgressEvent: (updatedDoc) => {
+          this.emitUpdate(job.jobId, updatedDoc);
+        },
       });
-      this.emitUpdate(job.jobId, storage.getDocumentById(doc.id));
-      return;
-    }
+      pdfBuffer = null;
 
-    const resultDoc = await processAndIndexDocument(job.docId, pdfBuffer, {
-      jobId: job.jobId,
-      mode: job.mode,
-      pipelineConfig: job.pipelineConfig,
-      shouldCancel: () => job.cancelRequested,
-      onProgressEvent: (updatedDoc) => {
-        this.emitUpdate(job.jobId, updatedDoc);
-      },
-    });
-
-    job.finishedAt = new Date().toISOString();
-    if (
-      resultDoc.status === 'indexed' ||
-      resultDoc.status === 'text_indexed' ||
-      resultDoc.status === 'ocr_required'
-    ) {
-      job.state = 'completed';
-    } else if (resultDoc.status === 'cancelled') {
-      job.state = 'cancelled';
-    } else {
+      job.finishedAt = new Date().toISOString();
+      if (
+        resultDoc.status === 'indexed' ||
+        resultDoc.status === 'text_indexed' ||
+        resultDoc.status === 'ocr_required'
+      ) {
+        job.state = 'completed';
+      } else if (resultDoc.status === 'cancelled') {
+        job.state = 'cancelled';
+      } else {
+        job.state = 'failed';
+      }
+      this.emitUpdate(job.jobId, resultDoc);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`[JobManager] Unexpected failure running job ${job.jobId}:`, err);
       job.state = 'failed';
+      job.finishedAt = new Date().toISOString();
+      storage.updateDocument(job.docId, {
+        status: 'failed',
+        error: msg,
+        statusMessage: `Indexing job failed safely: ${msg}`,
+      });
+      this.emitUpdate(job.jobId, storage.getDocumentById(job.docId));
     }
-    this.emitUpdate(job.jobId, resultDoc);
   }
 
   cancelJob(jobId: string): ProcessingJob | undefined {

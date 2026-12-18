@@ -1,4 +1,5 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { config } from './config.js';
 import type {
@@ -12,19 +13,51 @@ import type {
   VisualAsset,
 } from './types.js';
 
-const UPLOADS_DIR = path.join(config.dataDir, 'uploads');
-const ASSETS_DIR = path.join(config.dataDir, 'assets');
-const METADATA_DIR = path.join(config.dataDir, 'metadata');
-const CHECKPOINTS_DIR = path.join(config.dataDir, 'checkpoints');
-const DOCS_FILE = path.join(METADATA_DIR, 'documents.json');
-const CHUNKS_FILE = path.join(METADATA_DIR, 'chunks.json');
-const VISUAL_ASSETS_FILE = path.join(METADATA_DIR, 'visual_assets.json');
+let ACTIVE_DATA_DIR = config.dataDir;
+let UPLOADS_DIR = path.join(ACTIVE_DATA_DIR, 'uploads');
+let TEMP_UPLOADS_DIR = path.join(ACTIVE_DATA_DIR, 'tmp-uploads');
+let ASSETS_DIR = path.join(ACTIVE_DATA_DIR, 'assets');
+let METADATA_DIR = path.join(ACTIVE_DATA_DIR, 'metadata');
+let CHECKPOINTS_DIR = path.join(ACTIVE_DATA_DIR, 'checkpoints');
+let DOCS_FILE = path.join(METADATA_DIR, 'documents.json');
+let CHUNKS_FILE = path.join(METADATA_DIR, 'chunks.json');
+let VISUAL_ASSETS_FILE = path.join(METADATA_DIR, 'visual_assets.json');
 
-function ensureDirectories() {
+function setStorageRoot(rootDir: string) {
+  ACTIVE_DATA_DIR = rootDir;
+  UPLOADS_DIR = path.join(rootDir, 'uploads');
+  TEMP_UPLOADS_DIR = path.join(rootDir, 'tmp-uploads');
+  ASSETS_DIR = path.join(rootDir, 'assets');
+  METADATA_DIR = path.join(rootDir, 'metadata');
+  CHECKPOINTS_DIR = path.join(rootDir, 'checkpoints');
+  DOCS_FILE = path.join(METADATA_DIR, 'documents.json');
+  CHUNKS_FILE = path.join(METADATA_DIR, 'chunks.json');
+  VISUAL_ASSETS_FILE = path.join(METADATA_DIR, 'visual_assets.json');
+}
+
+function createSubdirs() {
   fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+  fs.mkdirSync(TEMP_UPLOADS_DIR, { recursive: true });
   fs.mkdirSync(ASSETS_DIR, { recursive: true });
   fs.mkdirSync(METADATA_DIR, { recursive: true });
   fs.mkdirSync(CHECKPOINTS_DIR, { recursive: true });
+}
+
+function ensureDirectories() {
+  try {
+    createSubdirs();
+  } catch (err) {
+    const fallbackRoot = path.join(os.tmpdir(), 'apexeng-data');
+    if (ACTIVE_DATA_DIR !== fallbackRoot) {
+      console.warn(
+        `[Storage] Primary DATA_DIR "${ACTIVE_DATA_DIR}" is not writable (${err instanceof Error ? err.message : String(err)}); falling back to "${fallbackRoot}".`
+      );
+      setStorageRoot(fallbackRoot);
+      createSubdirs();
+    } else {
+      throw err;
+    }
+  }
 }
 
 function atomicWriteJson(filePath: string, data: unknown) {
@@ -79,6 +112,7 @@ export interface DocumentCheckpoint {
   qdrantUpsertedChunkIds: string[];
   pineconeUpsertedChunkIds?: string[];
   textPineconeDone?: boolean;
+  vectorTargetSignature?: string;
   activeVectorProvider?: 'pinecone' | 'qdrant';
   timingsMs: Record<string, number>;
   stageErrors?: Partial<Record<keyof DocumentStageStatuses, StageErrorInfo>>;
@@ -197,8 +231,18 @@ class PersistentStorage {
 
     this.initialized = true;
     console.log(
-      `[Storage] Initialized at ${config.dataDir} (${this.documents.length} docs, ${this.chunks.length} chunks, ${this.visualAssets.length} visual assets)`
+      `[Storage] Initialized at ${ACTIVE_DATA_DIR} (${this.documents.length} docs, ${this.chunks.length} chunks, ${this.visualAssets.length} visual assets)`
     );
+  }
+
+  getActiveDataDir(): string {
+    ensureDirectories();
+    return ACTIVE_DATA_DIR;
+  }
+
+  getTempUploadsDir(): string {
+    ensureDirectories();
+    return TEMP_UPLOADS_DIR;
   }
 
   getUploadsDir(): string {
@@ -274,14 +318,22 @@ class PersistentStorage {
       renderedPages: cp.renderedPages || [],
       extractedRegionsDone: Boolean(cp.extractedRegionsDone),
       ocrDone: cp.ocrDone || {},
+      ocrStageDone: Boolean(cp.ocrStageDone),
       visionDone: cp.visionDone || {},
       visionFailed: (cp.visionFailed as Record<string, StageErrorInfo>) || {},
+      visionStageDone: Boolean(cp.visionStageDone),
       multimodalChunkingDone: Boolean(cp.multimodalChunkingDone),
       multimodalBm25Done: Boolean(cp.multimodalBm25Done),
+      multimodalComplete: Boolean(cp.multimodalComplete),
       embeddedChunkIds: cp.embeddedChunkIds || [],
       embeddingsByChunkId: cp.embeddingsByChunkId || {},
       qdrantUpsertedChunkIds: cp.qdrantUpsertedChunkIds || [],
+      pineconeUpsertedChunkIds: cp.pineconeUpsertedChunkIds || [],
+      textPineconeDone: Boolean(cp.textPineconeDone),
+      vectorTargetSignature: cp.vectorTargetSignature,
+      activeVectorProvider: cp.activeVectorProvider,
       timingsMs: cp.timingsMs || {},
+      stageErrors: cp.stageErrors || {},
       lastError: cp.lastError,
       metrics: cp.metrics,
     } as DocumentCheckpoint;
@@ -334,6 +386,22 @@ class PersistentStorage {
     const targetPath = this.getPdfFilePath(storedFileName);
     fs.writeFileSync(targetPath, buffer);
     return targetPath;
+  }
+
+  savePdfFromFile(storedFileName: string, sourcePath: string): string {
+    ensureDirectories();
+    const targetPath = this.getPdfFilePath(storedFileName);
+    try {
+      fs.renameSync(sourcePath, targetPath);
+    } catch {
+      fs.copyFileSync(sourcePath, targetPath);
+      fs.unlinkSync(sourcePath);
+    }
+    return targetPath;
+  }
+
+  pdfFileExists(storedFileName: string): boolean {
+    return fs.existsSync(this.getPdfFilePath(storedFileName));
   }
 
   readPdfBuffer(storedFileName: string): Buffer | null {

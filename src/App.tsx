@@ -486,6 +486,25 @@ export default function App() {
     }
   };
 
+  const handleSyncPendingVectors = async (): Promise<{
+    ok: boolean;
+    queuedCount?: number;
+    error?: string;
+  }> => {
+    try {
+      const res = await fetch('/api/vectors/sync-pending', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        return { ok: false, error: data.error || `Sync failed (${res.status})` };
+      }
+      await fetchDocuments();
+      await fetchHealth();
+      return { ok: true, queuedCount: data.queuedCount };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Request failed' };
+    }
+  };
+
   const handleSaveQdrantConfig = async (params: {
     url: string;
     apiKey?: string;
@@ -1458,6 +1477,7 @@ export default function App() {
           onSaveGeminiKey={handleSaveGeminiKey}
           onSavePineconeConfig={handleSavePineconeConfig}
           onSaveQdrantConfig={handleSaveQdrantConfig}
+          onSyncPendingVectors={handleSyncPendingVectors}
           onRetryDoc={(docId, mode) => void handleReindexDoc(docId, mode)}
           onClose={() => setShowDiagnosticsModal(false)}
         />

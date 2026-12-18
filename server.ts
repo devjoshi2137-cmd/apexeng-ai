@@ -5,7 +5,6 @@ import fs from 'fs';
 import multer from 'multer';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { createServer as createViteServer } from 'vite';
 import { bm25Index } from './server/bm25.js';
 import { config, reloadConfig } from './server/config.js';
 import { checkGeminiStatus } from './server/embeddings.js';
@@ -25,7 +24,6 @@ import {
   type IndexingMode,
 } from './server/indexer.js';
 import { jobManager } from './server/jobManager.js';
-import { renderSinglePageThumbnailOnDemand } from './server/pdfMultimodal.js';
 import { extractPineconeDenseFieldInfo, pineconeStore } from './server/pinecone.js';
 import { normalizeQdrantUrl, qdrantStore } from './server/qdrant.js';
 import { resolveRetrievalConfig, runHybridRAGQuery } from './server/ragPipeline.js';
@@ -39,16 +37,58 @@ import type { EngineeringDoc, PipelinePerformanceConfig, RetrievalDiagnostics } 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Initialize persistent storage and BM25 index on startup
-storage.init();
-bm25Index.init();
+// Initialize persistent storage and BM25 index safely on startup
+let storageReady = false;
+try {
+  storage.init();
+  bm25Index.init();
+  storageReady = true;
+} catch (initErr) {
+  console.error('[Startup] Non-fatal storage/BM25 initialization warning:', initErr);
+}
 
 const app = express();
+app.disable('x-powered-by');
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ limit: '10mb', extended: true }));
 
+// Lightweight Render health endpoints: MUST NOT depend on Gemini, Pinecone, or Qdrant availability
+app.get('/health', (_req, res) => {
+  res.status(200).json({
+    ok: true,
+    status: 'ok',
+    service: 'apexeng-ai',
+    port: config.port,
+    environment: config.nodeEnv,
+    uptimeSec: Math.round(process.uptime()),
+    memoryMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
+    storageReady,
+  });
+});
+
+app.get('/readyz', (_req, res) => {
+  res.status(200).json({
+    ok: true,
+    ready: storageReady,
+    documentsCount: storage.getDocuments().length,
+    bm25Chunks: bm25Index.getStats().totalChunks,
+  });
+});
+
 const upload = multer({
-  storage: multer.memoryStorage(),
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      try {
+        cb(null, storage.getTempUploadsDir());
+      } catch (err) {
+        cb(err instanceof Error ? err : new Error(String(err)), '');
+      }
+    },
+    filename: (_req, file, cb) => {
+      const safeExt = path.extname(file.originalname || '.pdf').toLowerCase() === '.pdf' ? '.pdf' : '.bin';
+      cb(null, `upload-${Date.now()}-${crypto.randomBytes(4).toString('hex')}${safeExt}`);
+    },
+  }),
   limits: {
     fileSize: config.maxFileSizeBytes,
     files: 10,
@@ -63,6 +103,38 @@ const upload = multer({
     cb(null, true);
   },
 });
+
+async function computeFileSha256(filePath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('end', () => resolve(hash.digest('hex')));
+    stream.on('error', reject);
+  });
+}
+
+function hasPdfHeader(filePath: string): boolean {
+  let fd: number | null = null;
+  try {
+    const stat = fs.statSync(filePath);
+    if (stat.size < 8) return false;
+    const headerBuf = Buffer.allocUnsafe(8);
+    fd = fs.openSync(filePath, 'r');
+    const bytesRead = fs.readSync(fd, headerBuf, 0, 8, 0);
+    return bytesRead >= 5 && headerBuf.subarray(0, bytesRead).toString('latin1').includes('%PDF-');
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
 
 let lastQueryDiagnostics: RetrievalDiagnostics | null = null;
 
@@ -212,7 +284,7 @@ app.post('/api/config/pinecone', async (req, res) => {
     const rawIndexName =
       typeof req.body?.indexName === 'string' && req.body.indexName.trim()
         ? req.body.indexName.trim()
-        : config.pineconeIndexName || 'apexeng';
+        : config.pineconeIndexName || 'apexeng-gemini';
     const rawHost =
       typeof req.body?.host === 'string' ? req.body.host.trim().replace(/\/+$/, '') : config.pineconeHost || '';
     const rawNamespace = typeof req.body?.namespace === 'string' ? req.body.namespace.trim() : '';
@@ -291,9 +363,13 @@ app.post('/api/config/pinecone', async (req, res) => {
     }
 
     if (typeof actualDimension === 'number' && actualDimension !== config.geminiEmbeddingDim) {
+      const msg =
+        actualDimension === 1024
+          ? `Incompatible Pinecone index "${rawIndexName}": index dimension is 1024, whereas ApexEng uses ${config.geminiEmbeddingModel} (${config.geminiEmbeddingDim} dimensions). Embeddings will NOT be truncated or padded — use a 768-dimension cosine index such as "apexeng-gemini".`
+          : `Pinecone index "${rawIndexName}" has ${actualDimension} dimensions, but ApexEng uses ${config.geminiEmbeddingModel} (${config.geminiEmbeddingDim} dimensions).`;
       return res.status(400).json({
         success: false,
-        error: `Pinecone index "${rawIndexName}" has ${actualDimension} dimensions, but ApexEng uses ${config.geminiEmbeddingModel} (${config.geminiEmbeddingDim} dimensions).`,
+        error: msg,
       });
     }
     if (actualMetric && actualMetric !== 'cosine') {
@@ -330,7 +406,7 @@ app.get('/api/config/status', async (req, res) => {
   const forceProbe = req.query.probe === '1' || req.query.probe === 'true';
   const [gemini, vectorStore] = await Promise.all([
     checkGeminiStatus(forceProbe),
-    getVectorBackendStatuses(),
+    getVectorBackendStatuses(forceProbe),
   ]);
 
   res.json({
@@ -492,7 +568,7 @@ app.get('/api/health', async (req, res) => {
   }
   const [gemini, vectorStore] = await Promise.all([
     checkGeminiStatus(forceProbe),
-    getVectorBackendStatuses(),
+    getVectorBackendStatuses(forceProbe),
   ]);
   const qdrantStatus = vectorStore.qdrant;
   const pineconeStatus = vectorStore.pinecone;
@@ -659,6 +735,7 @@ app.get('/api/assets/:docId/:fileName', async (req, res) => {
       if (pdfBuffer) {
         try {
           const pageNum = parseInt(thumbMatch[1], 10);
+          const { renderSinglePageThumbnailOnDemand } = await import('./server/pdfMultimodal.js');
           const buf = await renderSinglePageThumbnailOnDemand(pdfBuffer, docId, pageNum);
           if (buf) {
             res.setHeader('Content-Type', 'image/png');
@@ -837,73 +914,88 @@ app.post('/api/documents/upload', (req, res) => {
       const errors: Array<{ fileName: string; error: string }> = [];
 
       for (const file of uploadedFiles) {
-        if (file.buffer.length < 8 || !file.buffer.subarray(0, 8).toString('latin1').includes('%PDF-')) {
-          errors.push({
-            fileName: file.originalname,
-            error: 'Invalid PDF file signature (%PDF- header missing).',
-          });
-          continue;
-        }
+        const tempPath = file.path;
+        try {
+          if (!tempPath || !hasPdfHeader(tempPath)) {
+            errors.push({
+              fileName: file.originalname,
+              error: 'Invalid PDF file signature (%PDF- header missing).',
+            });
+            continue;
+          }
 
-        const sha256 = crypto.createHash('sha256').update(file.buffer).digest('hex');
-        const dup = storage.findDocumentBySha256(sha256);
-        if (dup) {
-          duplicates.push({
-            fileName: file.originalname,
-            existingDocId: dup.id,
-            existingName: dup.name,
-          });
-          continue;
-        }
+          const sha256 = await computeFileSha256(tempPath);
+          const dup = storage.findDocumentBySha256(sha256);
+          if (dup) {
+            duplicates.push({
+              fileName: file.originalname,
+              existingDocId: dup.id,
+              existingName: dup.name,
+            });
+            continue;
+          }
 
-        const docId = `doc-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
-        const storedFileName = `${docId}.pdf`;
-        storage.savePdfBuffer(storedFileName, file.buffer);
+          const docId = `doc-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+          const storedFileName = `${docId}.pdf`;
+          storage.savePdfFromFile(storedFileName, tempPath);
 
-        const newDoc: EngineeringDoc = {
-          id: docId,
-          name: file.originalname,
-          category,
-          uploadDate: new Date().toISOString().split('T')[0],
-          createdAt: new Date().toISOString(),
-          size: formatBytes(file.size),
-          sizeBytes: file.size,
-          pageCount: 0,
-          summary: customSummary || `Engineering PDF: ${file.originalname}`,
-          sha256,
-          mimeType: 'application/pdf',
-          storedFileName,
-          processingMode,
-          status: 'queued',
-          statusMessage: `PDF uploaded (${processingMode} mode). Queued for text-first extraction...`,
-          progress: 2,
-          textIndexed: false,
-          bm25Indexed: false,
-          multimodalStatus: 'pending',
-          chunkCount: 0,
-          textChunkCount: 0,
-          visualChunkCount: 0,
-          ocrChunkCount: 0,
-          visualAssetCount: 0,
-          visionAnalyzedCount: 0,
-          pageImagesGenerated: 0,
-          embeddedChunkCount: 0,
-          isScannedPdf: false,
-          ocrRequired: false,
-          ocrProcessed: false,
-        };
+          const newDoc: EngineeringDoc = {
+            id: docId,
+            name: file.originalname,
+            category,
+            uploadDate: new Date().toISOString().split('T')[0],
+            createdAt: new Date().toISOString(),
+            size: formatBytes(file.size),
+            sizeBytes: file.size,
+            pageCount: 0,
+            summary: customSummary || `Engineering PDF: ${file.originalname}`,
+            sha256,
+            mimeType: 'application/pdf',
+            storedFileName,
+            processingMode,
+            status: 'queued',
+            statusMessage: `PDF uploaded (${processingMode} mode). Queued for text-first extraction...`,
+            progress: 2,
+            textIndexed: false,
+            bm25Indexed: false,
+            multimodalStatus: 'pending',
+            chunkCount: 0,
+            textChunkCount: 0,
+            visualChunkCount: 0,
+            ocrChunkCount: 0,
+            visualAssetCount: 0,
+            visionAnalyzedCount: 0,
+            pageImagesGenerated: 0,
+            embeddedChunkCount: 0,
+            isScannedPdf: false,
+            ocrRequired: false,
+            ocrProcessed: false,
+          };
 
-        storage.upsertDocument(newDoc);
+          storage.upsertDocument(newDoc);
 
-        if (waitForIndex) {
-          const indexedDoc = await processAndIndexDocument(docId, file.buffer, {
-            pipelineConfig,
-          });
-          createdDocs.push(indexedDoc);
-        } else {
-          const job = jobManager.enqueue({ docId, mode: 'resume', pipelineConfig });
-          jobIds.push(job.jobId);
-          createdDocs.push(storage.getDocumentById(docId)!);
+          if (waitForIndex) {
+            const pdfBuffer = storage.readPdfBuffer(storedFileName);
+            if (!pdfBuffer) {
+              throw new Error('Stored PDF could not be read for synchronous indexing.');
+            }
+            const indexedDoc = await processAndIndexDocument(docId, pdfBuffer, {
+              pipelineConfig,
+            });
+            createdDocs.push(indexedDoc);
+          } else {
+            const job = jobManager.enqueue({ docId, mode: 'resume', pipelineConfig });
+            jobIds.push(job.jobId);
+            createdDocs.push(storage.getDocumentById(docId)!);
+          }
+        } finally {
+          if (tempPath && fs.existsSync(tempPath)) {
+            try {
+              fs.unlinkSync(tempPath);
+            } catch {
+              // ignore temp cleanup errors
+            }
+          }
         }
       }
 
@@ -946,8 +1038,7 @@ app.post('/api/documents/:id/reindex', async (req, res) => {
     return res.status(404).json({ success: false, error: 'Document not found' });
   }
 
-  const pdfBuffer = storage.readPdfBuffer(doc.storedFileName);
-  if (!pdfBuffer) {
+  if (!storage.pdfFileExists(doc.storedFileName)) {
     return res.status(404).json({ success: false, error: 'Original PDF file missing on disk' });
   }
 
@@ -974,9 +1065,13 @@ app.post('/api/documents/:id/reindex', async (req, res) => {
   // Reload .env / .env.local and validate Gemini credentials before resuming incomplete stages
   reloadConfig();
   const geminiStatus =
-    mode !== 'retry_qdrant' && mode !== 'retry_vectors' ? await checkGeminiStatus(true) : undefined;
+    mode !== 'retry_qdrant' && mode !== 'retry_vectors' ? await checkGeminiStatus(false) : undefined;
 
   if (req.body?.sync === true) {
+    const pdfBuffer = storage.readPdfBuffer(doc.storedFileName);
+    if (!pdfBuffer) {
+      return res.status(404).json({ success: false, error: 'Original PDF file missing on disk' });
+    }
     const updated = await processAndIndexDocument(doc.id, pdfBuffer, {
       mode,
       pipelineConfig,
@@ -996,6 +1091,55 @@ app.post('/api/documents/:id/reindex', async (req, res) => {
     document: storage.getDocumentById(doc.id),
     geminiStatus,
   });
+});
+
+// Queue re-embedding / vector re-indexing for all existing documents not yet in the active 768d vector target
+app.post('/api/vectors/sync-pending', async (_req, res) => {
+  try {
+    reloadConfig();
+    const vectorStatus = await getVectorBackendStatuses(true);
+    if (!vectorStatus.connected) {
+      return res.status(400).json({
+        success: false,
+        error: `Active vector database is unavailable (${vectorStatus.error || 'offline'}). Configure a 768d Pinecone index or Qdrant first.`,
+        vectorStore: vectorStatus,
+      });
+    }
+    if (!config.geminiApiKey) {
+      return res.status(400).json({
+        success: false,
+        error: 'GEMINI_API_KEY is missing on server; cannot generate 768-dimension embeddings.',
+      });
+    }
+
+    const docs = storage.getDocuments();
+    const activeTarget = vectorStatus.indexOrCollection;
+    const queued: Array<{ docId: string; docName: string; jobId: string }> = [];
+
+    for (const doc of docs) {
+      if (!storage.pdfFileExists(doc.storedFileName)) continue;
+      const needsSync =
+        !doc.textIndexed ||
+        doc.vectorProvider !== vectorStatus.activeProvider ||
+        (doc.vectorIndexName && doc.vectorIndexName !== activeTarget);
+
+      if (needsSync) {
+        const job = jobManager.enqueue({ docId: doc.id, mode: 'retry_vectors' });
+        queued.push({ docId: doc.id, docName: doc.name, jobId: job.jobId });
+      }
+    }
+
+    return res.json({
+      success: true,
+      activeProvider: vectorStatus.activeProvider,
+      targetIndex: activeTarget,
+      queuedCount: queued.length,
+      queued,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to queue vector sync';
+    return res.status(500).json({ success: false, error: msg });
+  }
 });
 
 // Cancel active document indexing job
@@ -1127,6 +1271,7 @@ app.get('/api/rag/diagnostics', async (_req, res) => {
 async function startServer() {
   try {
     if (config.nodeEnv !== 'production') {
+      const { createServer: createViteServer } = await import('vite');
       const vite = await createViteServer({
         server: { middlewareMode: true },
         appType: 'spa',
@@ -1137,14 +1282,30 @@ async function startServer() {
       const indexHtml = path.join(distDir, 'index.html');
       if (!fs.existsSync(indexHtml)) {
         throw new Error(
-          `Production dist/index.html not found at ${indexHtml}. Run "npm run build" first.`
+          `Production dist/index.html not found at ${indexHtml}. Run "bun run build" first.`
         );
       }
-      app.use(express.static(distDir));
+      app.use(express.static(distDir, { maxAge: '1h', index: false }));
       app.get('*', (_req, res) => {
         res.sendFile(indexHtml);
       });
     }
+
+    // Express fallback JSON error handler so synchronous/middleware exceptions never drop sockets -> 502
+    app.use(
+      (
+        err: unknown,
+        _req: express.Request,
+        res: express.Response,
+        _next: express.NextFunction
+      ) => {
+        const msg = err instanceof Error ? err.message : 'Internal server error';
+        console.error('[Express Error Handler]:', err);
+        if (!res.headersSent) {
+          res.status(500).json({ success: false, error: msg });
+        }
+      }
+    );
 
     const server = app.listen(config.port, '0.0.0.0', () => {
       console.log(
@@ -1162,7 +1323,7 @@ async function startServer() {
         }/${config.qdrantCollection}`
       );
       // Run non-blocking startup diagnostics for Gemini API, Pinecone & Qdrant connections
-      void Promise.all([checkGeminiStatus(true), getVectorBackendStatuses()])
+      void Promise.all([checkGeminiStatus(true), getVectorBackendStatuses(true)])
         .then(([g, v]) => {
           console.log(
             `[Startup Probe] Gemini=${g.state} (embed=${g.embeddingModelStatus.available ? 'OK' : 'UNAVAILABLE'}, vision=${g.visionModelStatus.available ? 'OK' : 'UNAVAILABLE'}) | ActiveVector=${v.activeProvider} (${v.connected ? `OK, ${v.pointsCount} vecs` : 'OFFLINE'}) | Pinecone=${v.pinecone.connected ? `OK (${v.pinecone.pointsCount} vecs, ${v.pinecone.vectorDimensions ?? '?'}d)` : `OFFLINE (${v.pinecone.error || 'unconfigured'})`} | Qdrant=${v.qdrant.connected ? `OK (${v.qdrant.pointsCount} pts)` : `OFFLINE (${v.qdrant.error || 'offline'})`}`
@@ -1178,14 +1339,47 @@ async function startServer() {
         });
     });
 
+    // Align Node HTTP keep-alive timeouts above Render's 60s reverse-proxy idle timeout to eliminate spurious 502 Bad Gateway responses
+    server.keepAliveTimeout = 65_000;
+    server.headersTimeout = 66_000;
+    server.requestTimeout = 120_000;
+
     server.on('error', (err: NodeJS.ErrnoException) => {
       console.error(`[Startup Error] Failed to bind port ${config.port}:`, err.message);
       process.exit(1);
     });
+
+    const gracefulShutdown = async (signal: string) => {
+      console.log(`[Shutdown] Received ${signal}, closing HTTP server gracefully...`);
+      server.close(async () => {
+        try {
+          const { ocrEngine } = await import('./server/ocr.js');
+          await ocrEngine.terminate();
+        } catch {
+          // ignore OCR shutdown error
+        }
+        process.exit(0);
+      });
+      setTimeout(() => {
+        console.warn('[Shutdown] Forced exit after timeout.');
+        process.exit(0);
+      }, 10_000).unref();
+    };
+
+    process.on('SIGTERM', () => void gracefulShutdown('SIGTERM'));
+    process.on('SIGINT', () => void gracefulShutdown('SIGINT'));
   } catch (err) {
     console.error('[Startup Fatal Error]:', err);
     process.exit(1);
   }
 }
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[Process] Unhandled Promise Rejection prevented crash:', reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('[Process] Uncaught Exception:', err);
+});
 
 startServer();

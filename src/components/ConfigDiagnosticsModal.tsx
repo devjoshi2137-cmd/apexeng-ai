@@ -33,6 +33,7 @@ interface ConfigDiagnosticsModalProps {
     apiKey?: string;
     collection?: string;
   }) => Promise<{ ok: boolean; error?: string }>;
+  onSyncPendingVectors?: () => Promise<{ ok: boolean; queuedCount?: number; error?: string }>;
   onRetryDoc: (docId: string, mode: IndexingMode) => void;
   onClose: () => void;
 }
@@ -78,6 +79,7 @@ export const ConfigDiagnosticsModal: React.FC<ConfigDiagnosticsModalProps> = ({
   onSaveGeminiKey,
   onSavePineconeConfig,
   onSaveQdrantConfig,
+  onSyncPendingVectors,
   onRetryDoc,
   onClose,
 }) => {
@@ -85,7 +87,7 @@ export const ConfigDiagnosticsModal: React.FC<ConfigDiagnosticsModalProps> = ({
   const [isSavingKey, setIsSavingKey] = useState(false);
   const [saveKeyFeedback, setSaveKeyFeedback] = useState<{ ok: boolean; message: string } | null>(null);
   const [pineconeIndexInput, setPineconeIndexInput] = useState(
-    health?.pinecone?.indexName || 'apexeng'
+    health?.pinecone?.indexName || 'apexeng-gemini'
   );
   const [pineconeHostInput, setPineconeHostInput] = useState(
     health?.pinecone?.host || ''
@@ -93,6 +95,8 @@ export const ConfigDiagnosticsModal: React.FC<ConfigDiagnosticsModalProps> = ({
   const [pineconeKeyInput, setPineconeKeyInput] = useState('');
   const [isSavingPinecone, setIsSavingPinecone] = useState(false);
   const [savePineconeFeedback, setSavePineconeFeedback] = useState<{ ok: boolean; message: string } | null>(null);
+  const [isSyncingVectors, setIsSyncingVectors] = useState(false);
+  const [syncFeedback, setSyncFeedback] = useState<{ ok: boolean; message: string } | null>(null);
   const [qdrantUrlInput, setQdrantUrlInput] = useState('');
   const [qdrantKeyInput, setQdrantKeyInput] = useState('');
   const [isSavingQdrant, setIsSavingQdrant] = useState(false);
@@ -425,7 +429,7 @@ export const ConfigDiagnosticsModal: React.FC<ConfigDiagnosticsModalProps> = ({
               </div>
               <div className="text-[11px] text-slate-400 space-y-0.5">
                 <div>
-                  Index: <span className="text-slate-200 font-mono">{pc?.indexName || 'apexeng'}</span> • Dims:{' '}
+                  Index: <span className="text-slate-200 font-mono">{pc?.indexName || 'apexeng-gemini'}</span> • Dims:{' '}
                   <span className="text-slate-200 font-mono">
                     {pc?.vectorDimensions ?? g?.embeddingDimensions ?? 768}d
                   </span>{' '}
@@ -452,7 +456,7 @@ export const ConfigDiagnosticsModal: React.FC<ConfigDiagnosticsModalProps> = ({
                       type="text"
                       value={pineconeIndexInput}
                       onChange={(e) => setPineconeIndexInput(e.target.value)}
-                      placeholder="Index name (e.g. apexeng)"
+                      placeholder="Index name (apexeng-gemini)"
                       className="w-28 bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-[10px] text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500"
                     />
                     <input
@@ -633,12 +637,42 @@ export const ConfigDiagnosticsModal: React.FC<ConfigDiagnosticsModalProps> = ({
 
           {/* 10. Pending Indexing Tasks */}
           <div className="rounded-xl border border-slate-800 bg-slate-900/55 p-4 space-y-2.5">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="font-semibold text-white">10. Pending Indexing &amp; Recovery Tasks</span>
-              <span className="text-[11px] text-slate-400">
-                {pendingJobs.length === 0 ? 'All uploaded documents completed' : `${pendingJobs.length} pending`}
-              </span>
+              <div className="flex items-center space-x-2">
+                {onSyncPendingVectors && vs?.connected && d && d.total > 0 && (
+                  <button
+                    type="button"
+                    disabled={isSyncingVectors}
+                    onClick={async () => {
+                      setIsSyncingVectors(true);
+                      setSyncFeedback(null);
+                      const res = await onSyncPendingVectors();
+                      setIsSyncingVectors(false);
+                      setSyncFeedback({
+                        ok: res.ok,
+                        message: res.ok
+                          ? res.queuedCount
+                            ? `Queued ${res.queuedCount} document(s) for 768d vector indexing.`
+                            : 'All uploaded documents are already synced with the active 768d vector index.'
+                          : res.error || 'Failed to sync documents.',
+                      });
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/30 border border-cyan-500/30 text-cyan-300 text-[10px] font-medium disabled:opacity-50"
+                  >
+                    {isSyncingVectors ? 'Syncing...' : 'Sync Docs to Vector DB'}
+                  </button>
+                )}
+                <span className="text-[11px] text-slate-400">
+                  {pendingJobs.length === 0 ? 'All uploaded documents completed' : `${pendingJobs.length} pending`}
+                </span>
+              </div>
             </div>
+            {syncFeedback && (
+              <div className={`text-[10px] ${syncFeedback.ok ? 'text-emerald-300' : 'text-red-300'}`}>
+                {syncFeedback.message}
+              </div>
+            )}
             {pendingJobs.length === 0 ? (
               <p className="text-[11px] text-emerald-400/90">
                 No pending indexing tasks remain.

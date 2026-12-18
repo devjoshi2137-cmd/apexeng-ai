@@ -39,10 +39,10 @@ export interface VectorStoreAdapter {
   countByDocId: (docId: string) => Promise<number>;
 }
 
-export async function getVectorBackendStatuses(): Promise<UnifiedVectorStatus> {
+export async function getVectorBackendStatuses(forceProbe = false): Promise<UnifiedVectorStatus> {
   const [pinecone, qdrant] = await Promise.all([
-    pineconeStore.getStatus(),
-    qdrantStore.getStatus(),
+    pineconeStore.getStatus(forceProbe),
+    qdrantStore.getStatus(forceProbe),
   ]);
 
   const pref = config.vectorDbProvider;
@@ -119,12 +119,12 @@ export async function getVectorBackendStatuses(): Promise<UnifiedVectorStatus> {
   };
 }
 
-export async function selectActiveVectorStore(): Promise<{
+export async function selectActiveVectorStore(forceProbe = false): Promise<{
   provider: ActiveVectorProvider;
   store: VectorStoreAdapter | null;
   status: UnifiedVectorStatus;
 }> {
-  const status = await getVectorBackendStatuses();
+  const status = await getVectorBackendStatuses(forceProbe);
   if (status.activeProvider === 'pinecone') {
     return {
       provider: 'pinecone',

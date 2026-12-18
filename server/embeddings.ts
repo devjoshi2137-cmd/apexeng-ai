@@ -62,6 +62,7 @@ export function getGeminiClient(): GoogleGenAI {
     clientInstance = new GoogleGenAI({
       apiKey,
       httpOptions: {
+        timeout: config.geminiTimeoutMs,
         headers: {
           'User-Agent': 'apexeng-ai-hybrid-rag',
         },
@@ -313,15 +314,23 @@ async function embedBatchWithRetry(
   let lastErr: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
-      const response = await ai.models.embedContent({
-        model,
-        contents: texts,
-        config: {
-          taskType,
-          outputDimensionality,
-          ...(taskType === 'RETRIEVAL_DOCUMENT' && title ? { title } : {}),
-        },
-      });
+      const response = await Promise.race([
+        ai.models.embedContent({
+          model,
+          contents: texts,
+          config: {
+            taskType,
+            outputDimensionality,
+            ...(taskType === 'RETRIEVAL_DOCUMENT' && title ? { title } : {}),
+          },
+        }),
+        new Promise<never>((_, reject) =>
+          setTimeout(
+            () => reject(new Error(`Gemini embedding request timed out after ${config.geminiTimeoutMs}ms`)),
+            config.geminiTimeoutMs
+          )
+        ),
+      ]);
 
       const embeddings = response.embeddings;
       if (!Array.isArray(embeddings) || embeddings.length !== texts.length) {

@@ -636,12 +636,52 @@ export async function processAndIndexDocument(
 
     // Check live vector DB availability (Pinecone or Qdrant) BEFORE calling Gemini Embeddings:
     // If Gemini key is missing OR no vector store is reachable, complete cleanly as BM25 Ready without burning embedding quota!
-    const vectorSelection = await selectActiveVectorStore();
+    const vectorSelection = await selectActiveVectorStore(false);
     vectorAvailable = Boolean(vectorSelection.store);
     activeVectorProvider = vectorSelection.provider;
     if (vectorSelection.provider !== 'none') {
       cp.activeVectorProvider = vectorSelection.provider;
     }
+    const activeTargetSignature =
+      vectorSelection.provider === 'pinecone'
+        ? `pinecone:${config.pineconeIndexName}:${config.pineconeNamespace}:${config.geminiEmbeddingDim}`
+        : vectorSelection.provider === 'qdrant'
+          ? `qdrant:${config.qdrantCollection}:${config.geminiEmbeddingDim}`
+          : 'none';
+
+    if (
+      activeTargetSignature !== 'none' &&
+      cp.vectorTargetSignature &&
+      cp.vectorTargetSignature !== activeTargetSignature
+    ) {
+      console.log(
+        `[Indexer] Vector target changed for "${existing.name}" (${cp.vectorTargetSignature} -> ${activeTargetSignature}); resetting stale vector upsert state for clean 768d re-index.`
+      );
+      if (vectorSelection.provider === 'pinecone') {
+        cp.textPineconeDone = false;
+        cp.pineconeUpsertedChunkIds = [];
+      } else if (vectorSelection.provider === 'qdrant') {
+        cp.textQdrantDone = false;
+        cp.qdrantUpsertedChunkIds = [];
+      }
+      // Drop any cached vectors whose dimension doesn't match configured 768d
+      for (const [cid, vec] of Object.entries(cp.embeddingsByChunkId)) {
+        if (!Array.isArray(vec) || vec.length !== config.geminiEmbeddingDim) {
+          delete cp.embeddingsByChunkId[cid];
+        }
+      }
+      cp.embeddedChunkIds = cp.embeddedChunkIds.filter(
+        (cid) => Array.isArray(cp.embeddingsByChunkId[cid]) && cp.embeddingsByChunkId[cid].length === config.geminiEmbeddingDim
+      );
+      if (cp.embeddedChunkIds.length < textChunks.length) {
+        cp.textEmbeddingsDone = false;
+      }
+      cp.vectorTargetSignature = activeTargetSignature;
+      storage.saveCheckpoint(docId, cp);
+    } else if (activeTargetSignature !== 'none' && !cp.vectorTargetSignature) {
+      cp.vectorTargetSignature = activeTargetSignature;
+    }
+
     const vectorProviderLabel =
       vectorSelection.provider === 'pinecone'
         ? 'Pinecone'
@@ -683,9 +723,11 @@ export async function processAndIndexDocument(
       return readyDoc!;
     }
 
-    // Check if text chunks already have valid cached embeddings even before vector upsert
+    // Check if text chunks already have valid exact-dimension cached embeddings
     const cachedTextCount = textChunks.filter(
-      (c) => Array.isArray(cp.embeddingsByChunkId[c.id]) && cp.embeddingsByChunkId[c.id].length > 0
+      (c) =>
+        Array.isArray(cp.embeddingsByChunkId[c.id]) &&
+        cp.embeddingsByChunkId[c.id].length === config.geminiEmbeddingDim
     ).length;
     if (textChunks.length > 0 && cachedTextCount === textChunks.length && !cp.textEmbeddingsDone) {
       cp.textEmbeddingsDone = true;
@@ -927,6 +969,7 @@ export async function processAndIndexDocument(
           embeddingDimensions: embedDimUsed,
           embeddedChunkCount: textChunks.length,
           vectorProvider: activeVectorProvider,
+          vectorIndexName: vectorSelection.status.indexOrCollection,
           error: undefined,
           lastErrorDetails: undefined,
         }
@@ -1345,6 +1388,7 @@ export async function processAndIndexDocument(
           embeddingModel: embeddingModelUsed,
           embeddingDimensions: embeddingDimUsed,
           vectorProvider: activeVectorProvider,
+          vectorIndexName: vectorSelection.status.indexOrCollection,
           ocrRequired: false,
           error: allVisionOk ? undefined : cp.lastError?.message,
           lastErrorDetails: allVisionOk ? undefined : cp.lastError,

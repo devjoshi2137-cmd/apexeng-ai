@@ -325,9 +325,9 @@ export function savePineconeConfigToEnvLocal(params: {
       'That looks like a Pinecone Host URL (https://...), not a Pinecone API key (pcsk_...). Paste the URL into Host and your pcsk_... secret into API Key.'
     );
   }
-  const cleanedIndexName = (params.indexName || 'apexeng').trim().replace(/^["']|["']$/g, '').trim();
+  const cleanedIndexName = (params.indexName || 'apexeng-gemini').trim().replace(/^["']|["']$/g, '').trim();
   if (!cleanedIndexName) {
-    throw new Error('PINECONE_INDEX_NAME is required (e.g., apexeng).');
+    throw new Error('PINECONE_INDEX_NAME is required (e.g., apexeng-gemini).');
   }
   const cleanedHost = (params.host || '').trim().replace(/^["']|["']$/g, '').replace(/\/+$/, '').trim();
   if (cleanedHost && !/^https?:\/\//i.test(cleanedHost)) {

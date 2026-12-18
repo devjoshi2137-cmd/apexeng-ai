@@ -28,6 +28,7 @@ class QdrantVectorStore {
   private clientConfigKey: string = '';
   private verifiedDimension: number | null = null;
   private verifiedCollection: string = '';
+  private cachedStatus: { status: QdrantStatus; sig: string; expiresAt: number } | null = null;
 
   private getClient(): QdrantClient {
     const normalizedUrl = normalizeQdrantUrl(config.qdrantUrl);
@@ -274,9 +275,20 @@ class QdrantVectorStore {
     return countResp.count;
   }
 
-  async getStatus(): Promise<QdrantStatus> {
+  async getStatus(forceProbe = false): Promise<QdrantStatus> {
+    const normalizedUrl = normalizeQdrantUrl(config.qdrantUrl);
+    const sig = `${normalizedUrl}|${config.qdrantCollection}|${config.qdrantApiKey ? '1' : '0'}`;
+    if (
+      !forceProbe &&
+      this.cachedStatus &&
+      this.cachedStatus.sig === sig &&
+      Date.now() < this.cachedStatus.expiresAt
+    ) {
+      return this.cachedStatus.status;
+    }
+
     const client = this.getClient();
-    const timeoutMs = 5000;
+    const timeoutMs = 4500;
     try {
       const collections = await Promise.race([
         client.getCollections(),
@@ -286,13 +298,15 @@ class QdrantVectorStore {
       ]);
       const exists = collections.collections.some((c) => c.name === config.qdrantCollection);
       if (!exists) {
-        return {
+        const res: QdrantStatus = {
           connected: true,
-          url: config.qdrantUrl,
+          url: normalizedUrl,
           collection: config.qdrantCollection,
           collectionExists: false,
           pointsCount: 0,
         };
+        this.cachedStatus = { status: res, sig, expiresAt: Date.now() + 15_000 };
+        return res;
       }
 
       const info = await client.getCollection(config.qdrantCollection);
@@ -304,25 +318,29 @@ class QdrantVectorStore {
         distance = String((vectorsConfig as { distance?: unknown }).distance || 'Cosine');
       }
 
-      return {
+      const res: QdrantStatus = {
         connected: true,
-        url: config.qdrantUrl,
+        url: normalizedUrl,
         collection: config.qdrantCollection,
         collectionExists: true,
         pointsCount: info.points_count ?? 0,
         vectorDimensions,
         distance,
       };
+      this.cachedStatus = { status: res, sig, expiresAt: Date.now() + 15_000 };
+      return res;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      return {
+      const res: QdrantStatus = {
         connected: false,
-        url: normalizeQdrantUrl(config.qdrantUrl),
+        url: normalizedUrl,
         collection: config.qdrantCollection,
         collectionExists: false,
         pointsCount: 0,
         error: msg,
       };
+      this.cachedStatus = { status: res, sig, expiresAt: Date.now() + 10_000 };
+      return res;
     }
   }
 }

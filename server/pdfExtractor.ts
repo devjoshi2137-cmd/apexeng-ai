@@ -624,7 +624,7 @@ export async function extractPdfText(
       completedPages += 1;
     };
 
-    const BATCH = options?.skipOperatorScan ? 12 : 4;
+    const BATCH = options?.skipOperatorScan ? 4 : 3;
     const progressStep = Math.max(24, Math.ceil(pageCount / 10));
     let lastReportedCompleted = 0;
     for (let start = 1; start <= pageCount; start += BATCH) {
@@ -643,8 +643,9 @@ export async function extractPdfText(
       ) {
         lastReportedCompleted = completedPages;
         options.onProgress(completedPages, pageCount);
-        await new Promise((r) => setImmediate(r));
       }
+      // Always yield to the Node.js event loop between batches so /health and API queries never stall
+      await new Promise((r) => setImmediate(r));
     }
 
     const avgCharsPerPage = totalChars / pageCount;
@@ -793,6 +794,8 @@ export async function detectVisualPagesFromPdf(
 
       if (options?.onProgress && (pageNum % 15 === 0 || pageNum === total)) {
         options.onProgress(pageNum, total);
+      }
+      if (pageNum % 5 === 0) {
         await new Promise((r) => setImmediate(r));
       }
     }

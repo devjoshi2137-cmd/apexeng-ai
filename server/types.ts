@@ -245,6 +245,7 @@ export interface EngineeringDoc {
   embeddingModel?: string;
   embeddingDimensions?: number;
   vectorProvider?: 'pinecone' | 'qdrant' | 'none';
+  vectorIndexName?: string;
   isScannedPdf: boolean;
   ocrRequired: boolean;
   ocrProcessed: boolean;

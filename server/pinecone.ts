@@ -144,6 +144,7 @@ class PineconeVectorStore {
   private clientKey: string = '';
   private verifiedSignature: string = '';
   private resolvedHostCache: { indexName: string; host: string; dimension?: number; metric?: string } | null = null;
+  private cachedStatus: { status: PineconeStatus; sig: string; expiresAt: number } | null = null;
 
   private getCredentialsError(): string | undefined {
     if (config.pineconeKeyLooksLikeUrl) {
@@ -264,7 +265,7 @@ class PineconeVectorStore {
     const actualDim = stats.dimension ?? target.dimension;
     if (typeof actualDim === 'number' && actualDim !== expectedDim) {
       throw new Error(
-        `Pinecone index "${config.pineconeIndexName}" has dimension ${actualDim}, which does not match configured embedding dimension ${expectedDim}. Configure the index with ${expectedDim} dimensions or update GEMINI_EMBEDDING_DIM.`
+        `Incompatible Pinecone dimension: index "${config.pineconeIndexName}" has ${actualDim} dimensions, whereas ${config.geminiEmbeddingModel} produces ${expectedDim} dimensions. Embeddings will NOT be truncated or padded. Point PINECONE_INDEX_NAME & PINECONE_HOST to a ${expectedDim}-dimension cosine index (e.g. "apexeng-gemini").`
       );
     }
 
@@ -277,14 +278,25 @@ class PineconeVectorStore {
     this.verifiedSignature = signature;
   }
 
-  async getStatus(): Promise<PineconeStatus> {
+  async getStatus(forceProbe = false): Promise<PineconeStatus> {
     const checkedAt = new Date().toISOString();
     const expectedDimensions = config.geminiEmbeddingDim;
+    const statusSig = `${config.pineconeApiKey ? '1' : '0'}|${config.pineconeKeyLooksLikeUrl ? 'url' : ''}|${config.pineconeIndexName}|${config.pineconeHost}|${config.pineconeNamespace}|${expectedDimensions}`;
+
+    if (
+      !forceProbe &&
+      this.cachedStatus &&
+      this.cachedStatus.sig === statusSig &&
+      Date.now() < this.cachedStatus.expiresAt
+    ) {
+      return this.cachedStatus.status;
+    }
+
     const base: PineconeStatus = {
       provider: 'pinecone',
       configured: Boolean(config.pineconeApiKey) && Boolean(config.pineconeIndexName || config.pineconeHost),
       connected: false,
-      indexName: config.pineconeIndexName || 'apexeng',
+      indexName: config.pineconeIndexName || 'apexeng-gemini',
       host: normalizePineconeHost(config.pineconeHost),
       namespace: config.pineconeNamespace || '',
       indexExists: false,
@@ -298,10 +310,9 @@ class PineconeVectorStore {
 
     const credErr = this.getCredentialsError();
     if (credErr) {
-      return {
-        ...base,
-        error: credErr,
-      };
+      const report = { ...base, error: credErr };
+      this.cachedStatus = { status: report, sig: statusSig, expiresAt: Date.now() + 5_000 };
+      return report;
     }
 
     const start = Date.now();
@@ -309,7 +320,11 @@ class PineconeVectorStore {
       const pc = this.getClient();
       const target = await this.resolveTargetHost(pc);
       const idx = this.getTargetIndex(target.host);
-      const stats = await withTimeout(idx.describeIndexStats(), 6000, 'Pinecone describeIndexStats');
+      const stats = await withTimeout(
+        idx.describeIndexStats(),
+        Math.min(config.pineconeTimeoutMs, 6000),
+        'Pinecone describeIndexStats'
+      );
       const latencyMs = Date.now() - start;
 
       const actualDim = stats.dimension ?? target.dimension;
@@ -318,10 +333,12 @@ class PineconeVectorStore {
       const metricMatches = metric === 'cosine';
 
       const ns = config.pineconeNamespace || '';
-      const pointsCount =
-        ns && stats.namespaces && stats.namespaces[ns]
-          ? stats.namespaces[ns].recordCount
-          : stats.totalRecordCount ?? 0;
+      const pointsCount = ns
+        ? stats.namespaces?.[ns]?.recordCount ?? 0
+        : stats.namespaces?.['__default__']?.recordCount ??
+          stats.namespaces?.['']?.recordCount ??
+          stats.totalRecordCount ??
+          0;
 
       const errors: string[] = [];
       if (target.ready === false) {
@@ -329,7 +346,7 @@ class PineconeVectorStore {
       }
       if (!dimensionMatches) {
         errors.push(
-          `Dimension mismatch: Pinecone index has ${actualDim} dimensions, but ${config.geminiEmbeddingModel} uses ${expectedDimensions}.`
+          `Incompatible dimension: Pinecone index "${base.indexName}" is ${actualDim}d, while ${config.geminiEmbeddingModel} is ${expectedDimensions}d. Use a ${expectedDimensions}d cosine index (e.g., "apexeng-gemini").`
         );
       }
       if (!metricMatches) {
@@ -337,7 +354,7 @@ class PineconeVectorStore {
       }
 
       const healthy = target.ready !== false && dimensionMatches && metricMatches;
-      return {
+      const report: PineconeStatus = {
         ...base,
         connected: healthy,
         host: target.host,
@@ -350,12 +367,20 @@ class PineconeVectorStore {
         latencyMs,
         error: errors.length > 0 ? errors.join(' ') : undefined,
       };
+      this.cachedStatus = {
+        status: report,
+        sig: statusSig,
+        expiresAt: Date.now() + (healthy ? 15_000 : 5_000),
+      };
+      return report;
     } catch (err) {
-      return {
+      const report: PineconeStatus = {
         ...base,
         latencyMs: Date.now() - start,
         error: sanitizePineconeErrorMessage(err),
       };
+      this.cachedStatus = { status: report, sig: statusSig, expiresAt: Date.now() + 5_000 };
+      return report;
     }
   }
 
@@ -466,6 +491,7 @@ class PineconeVectorStore {
       );
     }
 
+    this.cachedStatus = null;
     return storedTotal;
   }
 
@@ -473,6 +499,11 @@ class PineconeVectorStore {
     queryVector: number[],
     options: { docIds?: string[]; limit?: number; contentTypes?: ContentType[] } = {}
   ): Promise<VectorCandidate[]> {
+    if (!Array.isArray(queryVector) || queryVector.length !== config.geminiEmbeddingDim) {
+      throw new Error(
+        `Incompatible query vector dimension (${queryVector?.length ?? 0}); expected ${config.geminiEmbeddingDim}. Embeddings will not be truncated or padded.`
+      );
+    }
     const limit = Math.max(1, Math.min(100, options.limit ?? config.vectorTopK));
     await this.ensureCollection(queryVector.length);
     const idx = this.getTargetIndex();
@@ -600,6 +631,7 @@ class PineconeVectorStore {
         `Failed to delete vectors for document "${docId}" from Pinecone: ${sanitizePineconeErrorMessage(err)}`
       );
     }
+    this.cachedStatus = null;
   }
 
   async countByDocId(docId: string): Promise<number> {
@@ -629,6 +661,7 @@ class PineconeVectorStore {
   clearCache(): void {
     this.verifiedSignature = '';
     this.resolvedHostCache = null;
+    this.cachedStatus = null;
   }
 }
 

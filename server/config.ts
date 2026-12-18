@@ -30,9 +30,15 @@ function parseBoolEnv(name: string, fallback: boolean): boolean {
 
 function buildConfigSnapshot() {
   const envStatus = getBackendEnvStatus();
+  const isHostedConstrained = Boolean(
+    process.env.RENDER ||
+      process.env.RENDER_SERVICE_ID ||
+      (process.env.NODE_ENV || '').toLowerCase() === 'production'
+  );
   return {
-    port: parseIntEnv('PORT', 3098),
+    port: parseIntEnv('PORT', 10000),
     nodeEnv: process.env.NODE_ENV || 'development',
+    isHostedConstrained,
     dataDir: path.resolve(process.env.DATA_DIR || path.join(PROJECT_ROOT, 'data')),
     projectRoot: envStatus.projectRoot,
     cwd: envStatus.cwd,
@@ -81,9 +87,11 @@ function buildConfigSnapshot() {
     )
       ? (process.env.PINECONE_API_KEY || '').trim().replace(/^["']|["']$/g, '').replace(/\/+$/, '').trim()
       : '',
-    pineconeIndexName: (process.env.PINECONE_INDEX_NAME || 'apexeng').trim().replace(/^["']|["']$/g, '').trim(),
+    pineconeIndexName: (process.env.PINECONE_INDEX_NAME || 'apexeng-gemini').trim().replace(/^["']|["']$/g, '').trim(),
     pineconeHost: (process.env.PINECONE_HOST || '').trim().replace(/^["']|["']$/g, '').replace(/\/+$/, '').trim(),
     pineconeNamespace: (process.env.PINECONE_NAMESPACE || '').trim().replace(/^["']|["']$/g, '').trim(),
+    pineconeTimeoutMs: parseIntEnv('PINECONE_TIMEOUT_MS', 15000),
+    geminiTimeoutMs: parseIntEnv('GEMINI_TIMEOUT_MS', 45000),
 
     // Qdrant Vector Database Configuration (Preserved; never deleted)
     qdrantUrl: (process.env.QDRANT_URL || 'http://localhost:6333').trim(),
@@ -113,10 +121,19 @@ function buildConfigSnapshot() {
     enableOcr: parseBoolEnv('ENABLE_OCR', true),
     ocrMinConfidence: parseIntEnv('OCR_MIN_CONFIDENCE', 60),
     enableVisionAnalysis: parseBoolEnv('ENABLE_VISION_ANALYSIS', true),
-    visionConcurrency: Math.max(1, Math.min(4, parseIntEnv('VISION_CONCURRENCY', 2))),
+    visionConcurrency: Math.max(
+      1,
+      Math.min(4, parseIntEnv('VISION_CONCURRENCY', isHostedConstrained ? 1 : 2))
+    ),
     visionTimeoutMs: parseIntEnv('VISION_TIMEOUT_MS', 45000),
-    maxVisionAssetsPerDoc: parseIntEnv('MAX_VISION_ASSETS_PER_DOC', 60),
-    maxConcurrentJobs: Math.max(1, Math.min(4, parseIntEnv('MAX_CONCURRENT_JOBS', 2))),
+    maxVisionAssetsPerDoc: parseIntEnv(
+      'MAX_VISION_ASSETS_PER_DOC',
+      isHostedConstrained ? 30 : 60
+    ),
+    maxConcurrentJobs: Math.max(
+      1,
+      Math.min(4, parseIntEnv('MAX_CONCURRENT_JOBS', isHostedConstrained ? 1 : 2))
+    ),
 
     // BM25 Parameters
     bm25K1: parseFloatEnv('BM25_K1', 1.5),

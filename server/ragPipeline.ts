@@ -571,11 +571,20 @@ async function generateContentWithModelFallback(
     errorsByModel = [];
     for (const model of orderedCandidates) {
       try {
-        const response = await ai.models.generateContent({
-          model,
-          contents: contents as never,
-          config: generationConfig,
-        });
+        const timeoutMs = config.geminiTimeoutMs;
+        const response = await Promise.race([
+          ai.models.generateContent({
+            model,
+            contents: contents as never,
+            config: generationConfig,
+          }),
+          new Promise<never>((_, reject) =>
+            setTimeout(
+              () => reject(new Error(`Gemini generateContent timed out after ${timeoutMs}ms`)),
+              timeoutMs
+            )
+          ),
+        ]);
         cachedWorkingGenModel = model;
         return { text: response.text || '', modelUsed: model };
       } catch (err) {

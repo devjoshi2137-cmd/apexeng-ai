@@ -33,7 +33,7 @@ const STAGE_ITEMS: Array<{ key: keyof DocumentStageStatuses; label: string }> = 
   { key: 'textExtracted', label: 'Text' },
   { key: 'bm25Indexed', label: 'BM25' },
   { key: 'embeddingsGenerated', label: 'Embeddings' },
-  { key: 'qdrantIndexed', label: 'Qdrant' },
+  { key: 'qdrantIndexed', label: 'Vectors' },
   { key: 'visualsExtracted', label: 'Visuals' },
   { key: 'ocrCompleted', label: 'OCR' },
   { key: 'visionAnalyzed', label: 'Vision' },
@@ -117,7 +117,7 @@ export const VaultView: React.FC<VaultViewProps> = ({
             Multimodal Engineering Document Vault
           </h2>
           <p className="text-xs text-slate-400">
-            Persistent PDFs, text-first extraction checkpoints, extracted diagrams, OCR text, BM25 & Qdrant vectors.
+            Persistent PDFs, text-first extraction checkpoints, extracted diagrams, OCR text, BM25 & Vector DB (Pinecone / Qdrant).
           </p>
         </div>
         <button
@@ -302,7 +302,7 @@ export const VaultView: React.FC<VaultViewProps> = ({
                       }`}
                     >
                       {doc.textIndexed
-                        ? 'Text Indexed (BM25 + Qdrant)'
+                        ? `Text Indexed (BM25 + ${doc.vectorProvider === 'pinecone' ? 'Pinecone' : doc.vectorProvider === 'qdrant' ? 'Qdrant' : 'Vectors'})`
                         : doc.bm25Indexed
                         ? 'BM25 Indexed · Search Ready'
                         : 'Text Pending'}
@@ -476,12 +476,12 @@ export const VaultView: React.FC<VaultViewProps> = ({
                         {doc.stageErrors?.qdrantIndexed && (
                           <button
                             type="button"
-                            onClick={() => onReindex(doc.id, 'retry_qdrant')}
+                            onClick={() => onReindex(doc.id, 'retry_vectors')}
                             className="px-2.5 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 text-xs font-medium flex items-center space-x-1 transition-colors"
-                            title="Retry Qdrant vector upsert using cached embeddings"
+                            title="Retry vector upsert using cached embeddings"
                           >
                             <RefreshCw className="w-3.5 h-3.5" />
-                            <span>Retry Qdrant</span>
+                            <span>Retry Vectors</span>
                           </button>
                         )}
                         {(m && m.failedItemsCount > 0) || doc.stageErrors?.visionAnalyzed ? (

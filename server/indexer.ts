@@ -12,7 +12,7 @@ import {
   extractMultimodalPageAssets,
   type ExtractedVisualRegion,
 } from './pdfMultimodal.js';
-import { qdrantStore } from './qdrant.js';
+import { selectActiveVectorStore, type ActiveVectorProvider, type VectorStoreAdapter } from './vectorStore.js';
 import { storage, type DocumentCheckpoint } from './storage.js';
 import type {
   CanonicalDocumentStatus,
@@ -92,7 +92,7 @@ const STAGE_LABELS: Record<ProcessingStageName, string> = {
   chunking_content: 'Chunking text',
   indexing_bm25: 'Building BM25 index',
   generating_embeddings: 'Generating embeddings',
-  indexing_qdrant: 'Inserting Qdrant vectors',
+  indexing_qdrant: 'Inserting vectors',
   text_indexed: 'Text indexed (searchable)',
   detecting_visual_content: 'Detecting visual pages',
   extracting_images: 'Extracting diagrams & images',
@@ -177,11 +177,18 @@ function computeStageStatuses(
   cp: DocumentCheckpoint,
   pCfg: PipelinePerformanceConfig,
   currentStage: ProcessingStageName,
-  qdrantConnected = true
+  vectorAvailable = true,
+  activeProvider: ActiveVectorProvider = 'qdrant'
 ): DocumentStageStatuses {
   const errs = cp.stageErrors || {};
   const failedVisionCount = Object.keys(cp.visionFailed || {}).length;
-  const vectorsDisabled = !config.geminiApiKey || !qdrantConnected;
+  const vectorsDisabled = !config.geminiApiKey || !vectorAvailable;
+  const textVectorsDone =
+    activeProvider === 'pinecone'
+      ? Boolean(cp.textPineconeDone)
+      : activeProvider === 'qdrant'
+        ? Boolean(cp.textQdrantDone)
+        : Boolean(cp.textPineconeDone || cp.textQdrantDone);
   return {
     pdfUploaded: 'completed',
     textExtracted: cp.extractionDone
@@ -207,7 +214,7 @@ function computeStageStatuses(
           : currentStage === 'generating_embeddings'
             ? 'in_progress'
             : 'pending',
-    qdrantIndexed: cp.textQdrantDone
+    qdrantIndexed: textVectorsDone
       ? 'completed'
       : errs.qdrantIndexed
         ? 'failed'
@@ -264,21 +271,28 @@ function computePipelineStatus(
   status: DocumentStatus,
   cp: DocumentCheckpoint,
   pCfg: PipelinePerformanceConfig,
-  qdrantConnected = true
+  vectorConnected = true,
+  activeProvider: ActiveVectorProvider = 'qdrant'
 ): CanonicalDocumentStatus {
-  if (status === 'failed' && !cp.textBm25Done && !cp.textQdrantDone) {
+  const textVectorsDone =
+    activeProvider === 'pinecone'
+      ? Boolean(cp.textPineconeDone)
+      : activeProvider === 'qdrant'
+        ? Boolean(cp.textQdrantDone)
+        : Boolean(cp.textPineconeDone || cp.textQdrantDone);
+  if (status === 'failed' && !cp.textBm25Done && !textVectorsDone) {
     return 'FAILED';
   }
   if (cp.multimodalComplete || (status === 'indexed' && (!pCfg.enableVisualDetection || cp.visionStageDone))) {
     return 'MULTIMODAL_COMPLETE';
   }
-  if (cp.textEmbeddingsDone && cp.textQdrantDone) {
+  if (cp.textEmbeddingsDone && textVectorsDone) {
     return pCfg.enableVisualDetection ? 'VISION_PENDING' : 'EMBEDDINGS_COMPLETE';
   }
-  if (cp.textEmbeddingsDone && !cp.textQdrantDone) {
+  if (cp.textEmbeddingsDone && !textVectorsDone) {
     return 'EMBEDDINGS_COMPLETE';
   }
-  if (cp.textBm25Done && (!config.geminiApiKey || !qdrantConnected)) {
+  if (cp.textBm25Done && (!config.geminiApiKey || !vectorConnected)) {
     return 'TEXT_INDEXED';
   }
   if (cp.textBm25Done) {
@@ -342,6 +356,8 @@ export async function processAndIndexDocument(
     embeddedChunkIds: [],
     embeddingsByChunkId: {},
     qdrantUpsertedChunkIds: [],
+    pineconeUpsertedChunkIds: [],
+    textPineconeDone: false,
     timingsMs: {},
     stageErrors: {},
   };
@@ -349,6 +365,7 @@ export async function processAndIndexDocument(
   cp.jobId = jobId;
   cp.pipelineConfig = pCfg;
   cp.stageErrors = cp.stageErrors || {};
+  cp.pineconeUpsertedChunkIds = cp.pineconeUpsertedChunkIds || [];
 
   // Migrate any legacy failed vision entries that were mistakenly saved in cp.visionDone with visionAnalyzed=false
   for (const [vid, asset] of Object.entries(cp.visionDone)) {
@@ -383,26 +400,36 @@ export async function processAndIndexDocument(
   } else if (mode === 'retry_embeddings') {
     cp.textEmbeddingsDone = false;
     cp.textQdrantDone = false;
+    cp.textPineconeDone = false;
     if (cp.stageErrors) {
       delete cp.stageErrors.embeddingsGenerated;
       delete cp.stageErrors.qdrantIndexed;
     }
-  } else if (mode === 'retry_qdrant') {
+  } else if (mode === 'retry_qdrant' || mode === 'retry_vectors') {
     cp.textQdrantDone = false;
+    cp.textPineconeDone = false;
     if (cp.stageErrors) {
       delete cp.stageErrors.qdrantIndexed;
     }
   }
 
   let currentStage: ProcessingStageName = 'uploaded';
-  let qdrantAvailable = true;
+  let vectorAvailable = true;
+  let activeVectorProvider: ActiveVectorProvider =
+    cp.activeVectorProvider || (cp.textPineconeDone ? 'pinecone' : 'qdrant');
+  const getUpsertedChunkIds = (): string[] =>
+    activeVectorProvider === 'pinecone'
+      ? (cp.pineconeUpsertedChunkIds = cp.pineconeUpsertedChunkIds || [])
+      : cp.qdrantUpsertedChunkIds;
+  const isTextVectorDone = (): boolean =>
+    activeVectorProvider === 'pinecone' ? Boolean(cp.textPineconeDone) : Boolean(cp.textQdrantDone);
 
   const metrics: IndexingProgressMetrics = {
     jobId,
     processingMode: pCfg.processingMode,
     stage: 'uploaded',
     stageLabel: STAGE_LABELS.uploaded,
-    textIndexed: cp.textQdrantDone,
+    textIndexed: isTextVectorDone(),
     bm25Indexed: cp.textBm25Done,
     multimodalComplete: false,
     totalPages: cp.pageCount || existing.pageCount || 0,
@@ -418,7 +445,7 @@ export async function processAndIndexDocument(
     chunksGenerated: storage.getChunks([docId]).length,
     bm25IndexedChunks: cp.textBm25Done ? storage.getChunks([docId]).length : 0,
     embeddingsGenerated: cp.embeddedChunkIds.length,
-    vectorsStored: cp.qdrantUpsertedChunkIds.length,
+    vectorsStored: getUpsertedChunkIds().length,
     startedAt: new Date(startMs).toISOString(),
     updatedAt: new Date().toISOString(),
     elapsedMs: 0,
@@ -448,12 +475,19 @@ export async function processAndIndexDocument(
       jobId,
       processingMode: pCfg.processingMode,
       status,
-      pipelineStatus: computePipelineStatus(status, cp, pCfg, qdrantAvailable),
+      pipelineStatus: computePipelineStatus(
+        status,
+        cp,
+        pCfg,
+        vectorAvailable,
+        activeVectorProvider
+      ),
       progress: Math.max(0, Math.min(100, Math.round(progress))),
       statusMessage,
       textIndexed: metrics.textIndexed,
       bm25Indexed: metrics.bm25Indexed,
-      stageStatuses: computeStageStatuses(cp, pCfg, stage, qdrantAvailable),
+      vectorProvider: activeVectorProvider,
+      stageStatuses: computeStageStatuses(cp, pCfg, stage, vectorAvailable, activeVectorProvider),
       stageErrors: cp.stageErrors && Object.keys(cp.stageErrors).length > 0 ? { ...cp.stageErrors } : undefined,
       metrics: { ...metrics },
       ...extra,
@@ -600,12 +634,23 @@ export async function processAndIndexDocument(
       );
     }
 
-    // Check live Qdrant availability BEFORE calling Gemini Embeddings:
-    // If Gemini key is missing OR Qdrant is offline (e.g., Render without Qdrant Cloud), complete cleanly as BM25 Ready without burning embedding quota!
-    const qStatus = textChunks.length > 0 ? await qdrantStore.getStatus() : { connected: false };
-    qdrantAvailable = qStatus.connected;
+    // Check live vector DB availability (Pinecone or Qdrant) BEFORE calling Gemini Embeddings:
+    // If Gemini key is missing OR no vector store is reachable, complete cleanly as BM25 Ready without burning embedding quota!
+    const vectorSelection = await selectActiveVectorStore();
+    vectorAvailable = Boolean(vectorSelection.store);
+    activeVectorProvider = vectorSelection.provider;
+    if (vectorSelection.provider !== 'none') {
+      cp.activeVectorProvider = vectorSelection.provider;
+    }
+    const vectorProviderLabel =
+      vectorSelection.provider === 'pinecone'
+        ? 'Pinecone'
+        : vectorSelection.provider === 'qdrant'
+          ? 'Qdrant'
+          : 'Vector DB';
+    const activeVectorStore: VectorStoreAdapter | null = vectorSelection.store;
 
-    if (textChunks.length > 0 && (!config.geminiApiKey || !qdrantAvailable)) {
+    if (textChunks.length > 0 && (!config.geminiApiKey || !vectorAvailable || !activeVectorStore)) {
       if (cp.stageErrors) {
         delete cp.stageErrors.embeddingsGenerated;
         delete cp.stageErrors.qdrantIndexed;
@@ -618,8 +663,8 @@ export async function processAndIndexDocument(
         'text_indexed',
         'completed',
         100,
-        !qdrantAvailable
-          ? `BM25 Indexed & Searchable (${textChunks.length} chunks across ${cp.pageCount} page(s) in ${totalSec}s). Vector storage skipped cleanly while Qdrant is offline.`
+        !vectorAvailable
+          ? `BM25 Indexed & Searchable (${textChunks.length} chunks across ${cp.pageCount} page(s) in ${totalSec}s). Vector storage skipped cleanly (${vectorSelection.status.error || 'Pinecone/Qdrant offline'}).`
           : `BM25 Indexed & Searchable (${textChunks.length} chunks across ${cp.pageCount} page(s) in ${totalSec}s).`,
         {
           textIndexed: false,
@@ -630,6 +675,7 @@ export async function processAndIndexDocument(
           pageCount: cp.pageCount,
           pdfMetadata: cp.pdfMetadata,
           isScannedPdf: cp.isScannedPdf,
+          vectorProvider: 'none',
           error: undefined,
           lastErrorDetails: undefined,
         }
@@ -637,9 +683,16 @@ export async function processAndIndexDocument(
       return readyDoc!;
     }
 
-    // If user requested retry_vision while text embeddings already failed/pending, still only retry Phase B if Phase A done or keep Phase A intact
-    // A4 & A5. Text Embeddings + Qdrant Vector Insertion (skip if scanned PDF with 0 text chunks — Phase B OCR will supply chunks)
-    if (textChunks.length > 0 && (!cp.textEmbeddingsDone || !cp.textQdrantDone)) {
+    // Check if text chunks already have valid cached embeddings even before vector upsert
+    const cachedTextCount = textChunks.filter(
+      (c) => Array.isArray(cp.embeddingsByChunkId[c.id]) && cp.embeddingsByChunkId[c.id].length > 0
+    ).length;
+    if (textChunks.length > 0 && cachedTextCount === textChunks.length && !cp.textEmbeddingsDone) {
+      cp.textEmbeddingsDone = true;
+    }
+
+    // A4 & A5. Text Embeddings + Active Vector DB Insertion (Pinecone or Qdrant)
+    if (textChunks.length > 0 && activeVectorStore && (!cp.textEmbeddingsDone || !isTextVectorDone())) {
       checkCancel();
       let activeVectors: number[][] | null = null;
       let embedModelUsed = existing.embeddingModel || config.geminiEmbeddingModel;
@@ -729,30 +782,30 @@ export async function processAndIndexDocument(
         throw embedErr;
       }
 
-      // Batch Upsert Text Vectors into Qdrant (uses cached cp.embeddingsByChunkId on retry_qdrant!)
+      // Batch Upsert Text Vectors into active vector store (Pinecone or Qdrant), reusing cached embeddings
       try {
-        if (!cp.textQdrantDone) {
+        if (!isTextVectorDone()) {
           checkCancel();
-          const tQdrant = Date.now();
-          const storedSet = new Set(cp.qdrantUpsertedChunkIds);
-          const chunksMissingQdrant =
+          const tVec = Date.now();
+          const upsertedList = getUpsertedChunkIds();
+          const storedSet = new Set(upsertedList);
+          const chunksMissingVector =
             mode === 'full' ? textChunks : textChunks.filter((c) => !storedSet.has(c.id));
 
           let vectorsForMissing: number[][];
           if (activeVectors && mode === 'full') {
             vectorsForMissing = activeVectors;
-          } else if (activeVectors && chunksMissingQdrant.length === textChunks.length) {
+          } else if (activeVectors && chunksMissingVector.length === textChunks.length) {
             vectorsForMissing = activeVectors;
           } else {
-            // Check if all missing chunks already have cached embeddings; generate only any missing ones
             const uncachedIdx: number[] = [];
-            chunksMissingQdrant.forEach((c, idx) => {
+            chunksMissingVector.forEach((c, idx) => {
               if (!Array.isArray(cp.embeddingsByChunkId[c.id]) || cp.embeddingsByChunkId[c.id].length === 0) {
                 uncachedIdx.push(idx);
               }
             });
             if (uncachedIdx.length > 0) {
-              const subsetChunks = uncachedIdx.map((i) => chunksMissingQdrant[i]);
+              const subsetChunks = uncachedIdx.map((i) => chunksMissingVector[i]);
               const regen = await generateDocumentEmbeddings(
                 subsetChunks.map((c) => c.text),
                 existing.name,
@@ -770,21 +823,24 @@ export async function processAndIndexDocument(
               embedDimUsed = regen.dimensions;
               subsetChunks.forEach((c, j) => {
                 cp.embeddingsByChunkId[c.id] = regen.vectors[j];
+                if (!cp.embeddedChunkIds.includes(c.id)) {
+                  cp.embeddedChunkIds.push(c.id);
+                }
               });
               storage.saveCheckpoint(docId, cp);
             }
-            vectorsForMissing = chunksMissingQdrant.map((c) => cp.embeddingsByChunkId[c.id]);
+            vectorsForMissing = chunksMissingVector.map((c) => cp.embeddingsByChunkId[c.id]);
           }
 
           syncProgress(
             'indexing_qdrant',
             'indexing_qdrant',
             49,
-            `Inserting ${chunksMissingQdrant.length} text vector(s) into Qdrant...`
+            `Inserting ${chunksMissingVector.length} text vector(s) into ${vectorProviderLabel}...`
           );
 
-          await qdrantStore.upsertDocumentChunks(
-            chunksMissingQdrant,
+          await activeVectorStore.upsertDocumentChunks(
+            chunksMissingVector,
             vectorsForMissing,
             { model: embedModelUsed, dimensions: embedDimUsed },
             {
@@ -793,35 +849,36 @@ export async function processAndIndexDocument(
                 for (const id of storedIds) {
                   if (!storedSet.has(id)) {
                     storedSet.add(id);
-                    cp.qdrantUpsertedChunkIds.push(id);
+                    upsertedList.push(id);
                   }
                 }
-                metrics.vectorsStored = cp.qdrantUpsertedChunkIds.length;
-                const pct = 49 + (cp.qdrantUpsertedChunkIds.length / Math.max(1, textChunks.length)) * 6;
+                metrics.vectorsStored = upsertedList.length;
+                const pct = 49 + (upsertedList.length / Math.max(1, textChunks.length)) * 6;
                 syncProgress(
                   'indexing_qdrant',
                   'indexing_qdrant',
                   pct,
-                  `Qdrant text upsert: ${cp.qdrantUpsertedChunkIds.length} / ${textChunks.length} vectors...`
+                  `${vectorProviderLabel} text upsert: ${upsertedList.length} / ${textChunks.length} vectors...`
                 );
                 storage.saveCheckpoint(docId, cp);
               },
             }
           );
 
-          cp.textQdrantDone = true;
-          if (cp.stageErrors) delete cp.stageErrors.qdrantIndexed;
-          cp.timingsMs.textQdrant = (cp.timingsMs.textQdrant || 0) + (Date.now() - tQdrant);
-          for (const c of textChunks) {
-            delete cp.embeddingsByChunkId[c.id];
+          if (activeVectorProvider === 'pinecone') {
+            cp.textPineconeDone = true;
+          } else {
+            cp.textQdrantDone = true;
           }
+          if (cp.stageErrors) delete cp.stageErrors.qdrantIndexed;
+          cp.timingsMs.textVectors = (cp.timingsMs.textVectors || 0) + (Date.now() - tVec);
           storage.saveCheckpoint(docId, cp);
         }
-      } catch (qdrantErr) {
-        if (qdrantErr instanceof Error && qdrantErr.message === 'JOB_CANCELLED') {
-          throw qdrantErr;
+      } catch (vecErr) {
+        if (vecErr instanceof Error && vecErr.message === 'JOB_CANCELLED') {
+          throw vecErr;
         }
-        const errInfo = buildStageError('indexing_qdrant', qdrantErr);
+        const errInfo = buildStageError('indexing_qdrant', vecErr);
         cp.stageErrors = { ...(cp.stageErrors || {}), qdrantIndexed: errInfo };
         cp.lastError = errInfo;
         metrics.lastError = errInfo;
@@ -832,7 +889,7 @@ export async function processAndIndexDocument(
             'text_indexed',
             'indexing_qdrant',
             49,
-            `Text Indexed – Qdrant Pending (${textChunks.length} chunks searchable via BM25; embeddings cached). ${errInfo.message}`,
+            `Text Indexed – ${vectorProviderLabel} Pending (${textChunks.length} chunks searchable via BM25; embeddings cached). ${errInfo.message}`,
             {
               textIndexed: false,
               bm25Indexed: true,
@@ -848,20 +905,20 @@ export async function processAndIndexDocument(
           );
           return pendingDoc!;
         }
-        throw qdrantErr;
+        throw vecErr;
       }
 
       metrics.textIndexed = true;
       metrics.embeddingsGenerated = textChunks.length;
-      metrics.vectorsStored = cp.qdrantUpsertedChunkIds.length;
+      metrics.vectorsStored = getUpsertedChunkIds().length;
 
       syncProgress(
         pCfg.enableVisualDetection ? 'text_indexed' : 'indexed',
         'text_indexed',
         pCfg.enableVisualDetection ? 56 : 100,
         pCfg.enableVisualDetection
-          ? `Text Indexed & Searchable (${textChunks.length} chunks in BM25 + Qdrant). Running Phase 2 visual analysis...`
-          : `Text Indexed (${textChunks.length} chunks). Visual detection disabled.`,
+          ? `Text Indexed & Searchable (${textChunks.length} chunks in BM25 + ${vectorProviderLabel}). Running Phase 2 visual analysis...`
+          : `Text Indexed (${textChunks.length} chunks in BM25 + ${vectorProviderLabel}). Visual detection disabled.`,
         {
           textIndexed: true,
           bm25Indexed: true,
@@ -869,11 +926,12 @@ export async function processAndIndexDocument(
           embeddingModel: embedModelUsed,
           embeddingDimensions: embedDimUsed,
           embeddedChunkCount: textChunks.length,
+          vectorProvider: activeVectorProvider,
           error: undefined,
           lastErrorDetails: undefined,
         }
       );
-    } else if (cp.textQdrantDone) {
+    } else if (isTextVectorDone()) {
       metrics.textIndexed = true;
       metrics.bm25Indexed = true;
       if (cp.stageErrors) {
@@ -1153,20 +1211,22 @@ export async function processAndIndexDocument(
       metrics.bm25IndexedChunks = allChunks.length;
       metrics.chunksGenerated = allChunks.length;
 
-      // Embed only chunks not yet in Qdrant/embeddings (especially visual/OCR chunks + any scanned PDF chunks)
-      const chunksNeedingVector = allChunks.filter(
-        (c) => !cp.qdrantUpsertedChunkIds.includes(c.id)
-      );
+      // Embed & upsert only chunks not yet in the active vector store (especially visual/OCR chunks + any scanned PDF chunks)
+      const upsertedList = getUpsertedChunkIds();
+      const upsertedSet = new Set(upsertedList);
+      const chunksNeedingVector = activeVectorStore
+        ? allChunks.filter((c) => !upsertedSet.has(c.id))
+        : [];
 
       let embeddingModelUsed = existing.embeddingModel || config.geminiEmbeddingModel;
       let embeddingDimUsed = existing.embeddingDimensions || config.geminiEmbeddingDim;
 
-      if (chunksNeedingVector.length > 0) {
+      if (activeVectorStore && chunksNeedingVector.length > 0) {
         syncProgress(
           metrics.textIndexed ? 'text_indexed' : 'embedding',
           'indexing_visual_chunks',
           91,
-          `Embedding & storing ${chunksNeedingVector.length} visual/OCR chunk(s) into Qdrant...`,
+          `Embedding & storing ${chunksNeedingVector.length} visual/OCR chunk(s) into ${vectorProviderLabel}...`,
           {
             chunkCount: allChunks.length,
             textChunkCount: textChunks.length,
@@ -1210,19 +1270,19 @@ export async function processAndIndexDocument(
         embeddingModelUsed = visEmbedRes.model;
         embeddingDimUsed = visEmbedRes.dimensions;
 
-        await qdrantStore.upsertDocumentChunks(
+        await activeVectorStore.upsertDocumentChunks(
           chunksNeedingVector,
           visEmbedRes.vectors,
           { model: visEmbedRes.model, dimensions: visEmbedRes.dimensions },
           {
             onBatchStored: (storedIds) => {
               for (const id of storedIds) {
-                if (!cp.qdrantUpsertedChunkIds.includes(id)) {
-                  cp.qdrantUpsertedChunkIds.push(id);
+                if (!upsertedSet.has(id)) {
+                  upsertedSet.add(id);
+                  upsertedList.push(id);
                 }
-                delete cp.embeddingsByChunkId[id];
               }
-              metrics.vectorsStored = cp.qdrantUpsertedChunkIds.length;
+              metrics.vectorsStored = upsertedList.length;
               storage.saveCheckpoint(docId, cp);
             },
           }
@@ -1230,10 +1290,18 @@ export async function processAndIndexDocument(
       }
 
       // Final Verification
-      syncProgress('verifying', 'final_verification', 98, 'Verifying Qdrant vector counts...');
-      const verifiedVectors = await qdrantStore.countByDocId(docId);
+      syncProgress('verifying', 'final_verification', 98, `Verifying ${vectorProviderLabel} vector counts...`);
+      let verifiedVectors = upsertedList.length;
+      if (activeVectorStore) {
+        try {
+          const storeCount = await activeVectorStore.countByDocId(docId);
+          verifiedVectors = Math.max(storeCount, upsertedList.length);
+        } catch {
+          verifiedVectors = upsertedList.length;
+        }
+      }
       metrics.vectorsStored = verifiedVectors;
-      metrics.textIndexed = true;
+      metrics.textIndexed = Boolean(activeVectorStore);
 
       const failedVisionCount = Object.keys(cp.visionFailed).length;
       const allVisionOk =
@@ -1249,7 +1317,6 @@ export async function processAndIndexDocument(
       metrics.multimodalComplete = allVisionOk;
       metrics.failedItemsCount = failedVisionCount;
 
-      cp.embeddingsByChunkId = {};
       storage.saveCheckpoint(docId, cp);
 
       const totalSec = ((Date.now() - startMs) / 1000).toFixed(1);
@@ -1274,9 +1341,10 @@ export async function processAndIndexDocument(
           visualAssetCount: visualAssets.length,
           visionAnalyzedCount: metrics.imagesAnalyzed,
           pageImagesGenerated: cp.renderedPages.length,
-          embeddedChunkCount: cp.qdrantUpsertedChunkIds.length,
+          embeddedChunkCount: upsertedList.length,
           embeddingModel: embeddingModelUsed,
           embeddingDimensions: embeddingDimUsed,
+          vectorProvider: activeVectorProvider,
           ocrRequired: false,
           error: allVisionOk ? undefined : cp.lastError?.message,
           lastErrorDetails: allVisionOk ? undefined : cp.lastError,

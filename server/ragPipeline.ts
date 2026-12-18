@@ -4,7 +4,7 @@ import { bm25Index } from './bm25.js';
 import { classifyChunkRole, isTocLikeText } from './chunker.js';
 import { config } from './config.js';
 import { generateQueryEmbedding, getGeminiClient } from './embeddings.js';
-import { qdrantStore } from './qdrant.js';
+import { selectActiveVectorStore } from './vectorStore.js';
 import { storage } from './storage.js';
 import type {
   BM25Candidate,
@@ -860,10 +860,13 @@ export async function runHybridRAGQuery(params: {
       vectorRetrieval: {
         status: 'skipped',
         latencyMs: 0,
-        collection: config.qdrantCollection,
+        provider: config.pineconeApiKey ? 'pinecone' : 'qdrant',
+        collection: config.pineconeApiKey ? config.pineconeIndexName : config.qdrantCollection,
         candidateCount: 0,
         topScore: 0,
-        details: { qdrantUrl: config.qdrantUrl },
+        details: {
+          provider: config.pineconeApiKey ? 'pinecone' : 'qdrant',
+        },
       },
       visualRetrieval: {
         status: 'skipped',
@@ -1008,35 +1011,67 @@ export async function runHybridRAGQuery(params: {
     };
   }
 
-  // Stage 4: Qdrant Vector Retrieval
+  // Stage 4: Vector Retrieval (Pinecone or Qdrant via unified router)
   let vectorCandidates: VectorCandidate[] = [];
   const vecStart = Date.now();
+  const vectorSelection = await selectActiveVectorStore();
   const anyDocsHaveVectors = targetDocs.some((d) => d.textIndexed || d.embeddedChunkCount > 0);
-  if (!anyDocsHaveVectors) {
+  const storeHasVectors = vectorSelection.status.connected && vectorSelection.status.pointsCount > 0;
+  const targetLabel =
+    vectorSelection.provider === 'pinecone'
+      ? `Pinecone index "${vectorSelection.status.indexOrCollection}"`
+      : vectorSelection.provider === 'qdrant'
+        ? `Qdrant collection "${vectorSelection.status.indexOrCollection}"`
+        : 'vector database';
+
+  if (!vectorSelection.store) {
     diagnostics.stages.vectorRetrieval = {
-      status: 'skipped',
-      latencyMs: 0,
-      collection: config.qdrantCollection,
+      status: anyDocsHaveVectors ? 'failed' : 'skipped',
+      latencyMs: Date.now() - vecStart,
+      provider: 'none',
+      collection: vectorSelection.status.indexOrCollection,
       candidateCount: 0,
       topScore: 0,
-      error: 'No Qdrant vectors stored yet for selected document(s) (Embeddings Pending — using BM25 retrieval).',
-      details: { qdrantUrl: config.qdrantUrl },
+      error: vectorSelection.status.error || 'Vector database offline (using BM25 lexical retrieval).',
+      details: {
+        provider: 'none',
+        configuredProvider: vectorSelection.status.configuredProvider,
+        pineconeConnected: vectorSelection.status.pinecone.connected,
+        qdrantConnected: vectorSelection.status.qdrant.connected,
+      },
+    };
+  } else if (!anyDocsHaveVectors && !storeHasVectors) {
+    diagnostics.stages.vectorRetrieval = {
+      status: 'skipped',
+      latencyMs: Date.now() - vecStart,
+      provider: vectorSelection.provider,
+      collection: vectorSelection.status.indexOrCollection,
+      candidateCount: 0,
+      topScore: 0,
+      error: `No vectors stored yet in ${targetLabel} for selected document(s) (Embeddings Pending — using BM25 retrieval).`,
+      details: {
+        provider: vectorSelection.provider,
+        distance: vectorSelection.status.distance || 'cosine',
+      },
     };
   } else if (!queryVector) {
     diagnostics.stages.vectorRetrieval = {
       status: !config.geminiApiKey ? 'skipped' : 'failed',
-      latencyMs: 0,
-      collection: config.qdrantCollection,
+      latencyMs: Date.now() - vecStart,
+      provider: vectorSelection.provider,
+      collection: vectorSelection.status.indexOrCollection,
       candidateCount: 0,
       topScore: 0,
       error: !config.geminiApiKey
         ? 'GEMINI_API_KEY missing: vector search skipped (no query embedding).'
         : 'Skipped vector search because query embedding generation failed.',
-      details: { qdrantUrl: config.qdrantUrl },
+      details: {
+        provider: vectorSelection.provider,
+      },
     };
   } else {
     try {
-      vectorCandidates = await qdrantStore.searchSimilar(queryVector, {
+      vectorCandidates = await vectorSelection.store.searchSimilar(queryVector, {
         docIds: activeDocIds,
         limit: cfg.vectorTopK,
       });
@@ -1044,20 +1079,30 @@ export async function runHybridRAGQuery(params: {
         diagnostics.stages.vectorRetrieval = {
           status: 'skipped',
           latencyMs: Date.now() - vecStart,
-          collection: config.qdrantCollection,
+          provider: vectorSelection.provider,
+          collection: vectorSelection.status.indexOrCollection,
           candidateCount: 0,
           topScore: 0,
-          error: 'No matching vector points returned in Qdrant for the selected documents.',
-          details: { qdrantUrl: config.qdrantUrl, distance: 'Cosine' },
+          error: `No matching vector records returned in ${targetLabel} for the selected documents.`,
+          details: {
+            provider: vectorSelection.provider,
+            distance: vectorSelection.status.distance || 'cosine',
+            dimensions: vectorSelection.status.vectorDimensions ?? config.geminiEmbeddingDim,
+          },
         };
       } else {
         diagnostics.stages.vectorRetrieval = {
           status: 'success',
           latencyMs: Date.now() - vecStart,
-          collection: config.qdrantCollection,
+          provider: vectorSelection.provider,
+          collection: vectorSelection.status.indexOrCollection,
           candidateCount: vectorCandidates.length,
           topScore: vectorCandidates[0]?.score ?? 0,
-          details: { qdrantUrl: config.qdrantUrl, distance: 'Cosine' },
+          details: {
+            provider: vectorSelection.provider,
+            distance: vectorSelection.status.distance || 'cosine',
+            dimensions: vectorSelection.status.vectorDimensions ?? config.geminiEmbeddingDim,
+          },
         };
       }
     } catch (err) {
@@ -1065,11 +1110,14 @@ export async function runHybridRAGQuery(params: {
       diagnostics.stages.vectorRetrieval = {
         status: 'failed',
         latencyMs: Date.now() - vecStart,
-        collection: config.qdrantCollection,
+        provider: vectorSelection.provider,
+        collection: vectorSelection.status.indexOrCollection,
         candidateCount: 0,
         topScore: 0,
         error: msg,
-        details: { qdrantUrl: config.qdrantUrl },
+        details: {
+          provider: vectorSelection.provider,
+        },
       };
     }
   }
@@ -1335,7 +1383,7 @@ export async function runHybridRAGQuery(params: {
         : 'bm25_fallback';
   const fallbackNotice =
     retrievalMode === 'bm25_fallback'
-      ? `Vector search unavailable (${diagnostics.stages.vectorRetrieval.error || 'Qdrant offline'}) — running in BM25 lexical + section-aware fallback mode.`
+      ? `Vector search unavailable (${diagnostics.stages.vectorRetrieval.error || 'Pinecone & Qdrant offline'}) — running in BM25 lexical + section-aware fallback mode.`
       : undefined;
   if (diagnostics.pipelineSummary) {
     diagnostics.pipelineSummary.retrievalMode = retrievalMode;

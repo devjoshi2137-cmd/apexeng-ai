@@ -462,6 +462,30 @@ export default function App() {
     }
   };
 
+  const handleSavePineconeConfig = async (params: {
+    apiKey?: string;
+    indexName: string;
+    host?: string;
+    namespace?: string;
+  }): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const res = await fetch('/api/config/pinecone', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(params),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        return { ok: false, error: data.error || `Pinecone connection failed (${res.status})` };
+      }
+      await fetchHealth(true);
+      await fetchDocuments();
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Request failed' };
+    }
+  };
+
   const handleSaveQdrantConfig = async (params: {
     url: string;
     apiKey?: string;
@@ -836,7 +860,7 @@ export default function App() {
               </span>
             </div>
             <p className="hidden sm:block text-[10px] text-slate-400 truncate">
-              Text + Diagrams + OCR + Gemini Vision + Qdrant + RRF
+              Text + Diagrams + OCR + Gemini Vision + {health?.vectorStore?.activeProvider === 'pinecone' ? 'Pinecone' : health?.vectorStore?.activeProvider === 'qdrant' ? 'Qdrant' : 'Vector DB'} + RRF
             </p>
           </div>
         </div>
@@ -903,18 +927,33 @@ export default function App() {
               void fetchHealth(true);
             }}
             className={`flex items-center space-x-1.5 text-[11px] px-2.5 py-1 rounded-full border font-medium ${
-              health?.qdrant.connected
+              health?.vectorStore?.connected || health?.pinecone?.connected || health?.qdrant?.connected
                 ? 'text-emerald-400 bg-emerald-500/10 border-emerald-500/25'
                 : 'text-red-300 bg-red-500/15 border-red-500/30'
             }`}
             title={
-              health?.qdrant.connected
-                ? `Qdrant connected (${health.qdrant.pointsCount} vectors) — click for diagnostics`
-                : health?.qdrant.error || 'Qdrant vector DB offline — click for diagnostics'
+              health?.vectorStore?.connected
+                ? `${health.vectorStore.label} connected (${health.vectorStore.pointsCount} vectors, ${health.vectorStore.vectorDimensions ?? 768}d) — click for diagnostics`
+                : health?.qdrant?.connected
+                  ? `Qdrant connected (${health.qdrant.pointsCount} vectors) — click for diagnostics`
+                  : health?.vectorStore?.error ||
+                    health?.pinecone?.error ||
+                    health?.qdrant?.error ||
+                    'Vector DB offline — click for diagnostics'
             }
           >
             <Database className="w-3 h-3" />
-            <span>{health?.qdrant.connected ? 'Qdrant OK' : 'Qdrant Offline'}</span>
+            <span>
+              {health?.vectorStore?.activeProvider === 'pinecone' && health.vectorStore.connected
+                ? 'Pinecone OK'
+                : health?.vectorStore?.activeProvider === 'qdrant' && health.vectorStore.connected
+                  ? 'Qdrant OK'
+                  : health?.qdrant?.connected
+                    ? 'Qdrant OK'
+                    : health?.pinecone?.configured || health?.vectorStore?.configuredProvider === 'pinecone'
+                      ? 'Pinecone Offline'
+                      : 'Vector Offline'}
+            </span>
           </button>
 
           <button
@@ -1417,6 +1456,7 @@ export default function App() {
           isProbing={isProbingHealth}
           onProbe={() => void fetchHealth(true)}
           onSaveGeminiKey={handleSaveGeminiKey}
+          onSavePineconeConfig={handleSavePineconeConfig}
           onSaveQdrantConfig={handleSaveQdrantConfig}
           onRetryDoc={(docId, mode) => void handleReindexDoc(docId, mode)}
           onClose={() => setShowDiagnosticsModal(false)}

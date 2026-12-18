@@ -59,6 +59,9 @@ export interface BackendEnvStatus {
   geminiKeyPresent: boolean;
   geminiKeyNonEmpty: boolean;
   geminiKeySource: 'process_env' | '.env.local' | '.env' | 'missing';
+  pineconeKeyPresent: boolean;
+  pineconeKeyLooksLikeUrl: boolean;
+  pineconeKeySource: 'process_env' | '.env.local' | '.env' | 'missing';
   recommendedEnvFile: string;
   loadedAt: string;
 }
@@ -112,6 +115,9 @@ export function loadBackendEnv(): BackendEnvStatus {
     ? 'process_env'
     : 'missing';
   let sawGeminiKeyDecl = INITIAL_SHELL_KEYS.has('GEMINI_API_KEY');
+  let pineconeKeySource: BackendEnvStatus['pineconeKeySource'] = INITIAL_SHELL_KEYS.has('PINECONE_API_KEY')
+    ? 'process_env'
+    : 'missing';
 
   // If process.env had an empty/placeholder GEMINI_API_KEY, clear it before reading files
   if (!INITIAL_SHELL_KEYS.has('GEMINI_API_KEY') && process.env.GEMINI_API_KEY !== undefined) {
@@ -159,6 +165,14 @@ export function loadBackendEnv(): BackendEnvStatus {
           } else if (spec.isOverride && !INITIAL_SHELL_KEYS.has(k)) {
             delete process.env.GEMINI_API_KEY;
           }
+        } else if (k === 'PINECONE_API_KEY') {
+          const cleanedPc = v.trim().replace(/^["']|["']$/g, '').trim();
+          if (cleanedPc && (spec.isOverride || !process.env.PINECONE_API_KEY)) {
+            process.env.PINECONE_API_KEY = cleanedPc;
+            pineconeKeySource = spec.file;
+          } else if (spec.isOverride && !INITIAL_SHELL_KEYS.has(k) && !cleanedPc) {
+            delete process.env.PINECONE_API_KEY;
+          }
         } else if (spec.isOverride || process.env[k] === undefined || process.env[k] === '') {
           process.env[k] = v;
         }
@@ -193,6 +207,12 @@ export function loadBackendEnv(): BackendEnvStatus {
     keySource = 'process_env';
   }
 
+  const rawPineconeKey = (process.env.PINECONE_API_KEY || '').trim().replace(/^["']|["']$/g, '').trim();
+  const pineconeKeyLooksLikeUrl = /^https?:\/\//i.test(rawPineconeKey);
+  if (rawPineconeKey && pineconeKeySource === 'missing') {
+    pineconeKeySource = 'process_env';
+  }
+
   latestEnvStatus = {
     projectRoot: PROJECT_ROOT,
     cwd,
@@ -202,6 +222,9 @@ export function loadBackendEnv(): BackendEnvStatus {
     geminiKeyPresent: Boolean(finalCleanedKey) || sawGeminiKeyDecl,
     geminiKeyNonEmpty: Boolean(finalCleanedKey),
     geminiKeySource: finalCleanedKey ? keySource : 'missing',
+    pineconeKeyPresent: Boolean(rawPineconeKey),
+    pineconeKeyLooksLikeUrl,
+    pineconeKeySource: rawPineconeKey ? pineconeKeySource : 'missing',
     recommendedEnvFile: path.join(PROJECT_ROOT, '.env.local'),
     loadedAt: new Date().toISOString(),
   };
@@ -285,6 +308,64 @@ export function saveQdrantConfigToEnvLocal(params: {
   }
   if (cleanedCollection) {
     existingLines.push(`QDRANT_COLLECTION="${cleanedCollection}"`);
+  }
+  fs.writeFileSync(envLocalPath, existingLines.join('\n') + '\n', 'utf-8');
+  return loadBackendEnv();
+}
+
+export function savePineconeConfigToEnvLocal(params: {
+  apiKey?: string;
+  indexName?: string;
+  host?: string;
+  namespace?: string;
+}): BackendEnvStatus {
+  const cleanedApiKey = (params.apiKey || '').trim().replace(/^["']|["']$/g, '').trim();
+  if (cleanedApiKey && /^https?:\/\//i.test(cleanedApiKey)) {
+    throw new Error(
+      'That looks like a Pinecone Host URL (https://...), not a Pinecone API key (pcsk_...). Paste the URL into Host and your pcsk_... secret into API Key.'
+    );
+  }
+  const cleanedIndexName = (params.indexName || 'apexeng').trim().replace(/^["']|["']$/g, '').trim();
+  if (!cleanedIndexName) {
+    throw new Error('PINECONE_INDEX_NAME is required (e.g., apexeng).');
+  }
+  const cleanedHost = (params.host || '').trim().replace(/^["']|["']$/g, '').replace(/\/+$/, '').trim();
+  if (cleanedHost && !/^https?:\/\//i.test(cleanedHost)) {
+    throw new Error('Please provide a valid https:// Pinecone Index Host URL.');
+  }
+  const cleanedNamespace = (params.namespace || '').trim().replace(/^["']|["']$/g, '').trim();
+
+  const envLocalPath = path.join(PROJECT_ROOT, '.env.local');
+  let existingLines: string[] = [];
+  if (fs.existsSync(envLocalPath)) {
+    const buf = fs.readFileSync(envLocalPath);
+    let content: string;
+    if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+      content = buf.slice(2).toString('utf16le');
+    } else {
+      content = buf.toString('utf-8');
+      if (content.charCodeAt(0) === 0xfeff) content = content.slice(1);
+    }
+    existingLines = content
+      .split(/\r?\n/)
+      .filter((line) => {
+        if (!cleanedApiKey && /^\s*PINECONE_API_KEY\s*=/.test(line)) return true;
+        return !/^\s*(?:PINECONE_(?:API_KEY|INDEX_NAME|HOST|NAMESPACE)|VECTOR_DB_PROVIDER)\s*=/.test(line);
+      });
+    while (existingLines.length > 0 && existingLines[existingLines.length - 1] === '') {
+      existingLines.pop();
+    }
+  }
+  existingLines.push(`VECTOR_DB_PROVIDER="pinecone"`);
+  if (cleanedApiKey) {
+    existingLines.push(`PINECONE_API_KEY="${cleanedApiKey}"`);
+  }
+  existingLines.push(`PINECONE_INDEX_NAME="${cleanedIndexName}"`);
+  if (cleanedHost) {
+    existingLines.push(`PINECONE_HOST="${cleanedHost}"`);
+  }
+  if (cleanedNamespace) {
+    existingLines.push(`PINECONE_NAMESPACE="${cleanedNamespace}"`);
   }
   fs.writeFileSync(envLocalPath, existingLines.join('\n') + '\n', 'utf-8');
   return loadBackendEnv();

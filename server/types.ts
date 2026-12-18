@@ -31,6 +31,7 @@ export type IndexingMode =
   | 'retry_failed_pages'
   | 'retry_embeddings'
   | 'retry_qdrant'
+  | 'retry_vectors'
   | 'retry_vision'
   | 'full';
 
@@ -243,6 +244,7 @@ export interface EngineeringDoc {
   embeddedChunkCount: number;
   embeddingModel?: string;
   embeddingDimensions?: number;
+  vectorProvider?: 'pinecone' | 'qdrant' | 'none';
   isScannedPdf: boolean;
   ocrRequired: boolean;
   ocrProcessed: boolean;
@@ -388,6 +390,7 @@ export interface RetrievalDiagnostics {
       topScore: number;
     };
     vectorRetrieval: StageDiagnostic & {
+      provider?: 'pinecone' | 'qdrant' | 'none';
       collection: string;
       candidateCount: number;
       topScore: number;

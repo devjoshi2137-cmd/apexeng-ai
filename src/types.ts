@@ -31,6 +31,7 @@ export type IndexingMode =
   | 'retry_failed_pages'
   | 'retry_embeddings'
   | 'retry_qdrant'
+  | 'retry_vectors'
   | 'retry_vision'
   | 'full';
 
@@ -215,6 +216,7 @@ export interface EngineeringDoc {
   embeddedChunkCount: number;
   embeddingModel?: string;
   embeddingDimensions?: number;
+  vectorProvider?: 'pinecone' | 'qdrant' | 'none';
   isScannedPdf: boolean;
   ocrRequired: boolean;
   ocrProcessed: boolean;
@@ -310,6 +312,7 @@ export interface RetrievalDiagnostics {
       topScore: number;
     };
     vectorRetrieval: StageDiagnostic & {
+      provider?: 'pinecone' | 'qdrant' | 'none';
       collection: string;
       candidateCount: number;
       topScore: number;
@@ -458,11 +461,40 @@ export interface HealthStatus {
     checkedAt: string;
     error?: string;
   };
+  pinecone?: {
+    provider: 'pinecone';
+    configured: boolean;
+    connected: boolean;
+    indexName: string;
+    host: string;
+    namespace: string;
+    indexExists: boolean;
+    ready: boolean;
+    pointsCount: number;
+    vectorDimensions?: number;
+    metric?: string;
+    dimensionMatches: boolean;
+    expectedDimensions: number;
+    latencyMs?: number;
+    error?: string;
+    checkedAt: string;
+  };
   qdrant: {
     connected: boolean;
     url: string;
     collection: string;
     collectionExists: boolean;
+    pointsCount: number;
+    vectorDimensions?: number;
+    distance?: string;
+    error?: string;
+  };
+  vectorStore?: {
+    activeProvider: 'pinecone' | 'qdrant' | 'none';
+    configuredProvider: 'auto' | 'pinecone' | 'qdrant';
+    connected: boolean;
+    label: string;
+    indexOrCollection: string;
     pointsCount: number;
     vectorDimensions?: number;
     distance?: string;

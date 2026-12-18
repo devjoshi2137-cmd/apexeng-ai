@@ -9,8 +9,15 @@ import { createServer as createViteServer } from 'vite';
 import { bm25Index } from './server/bm25.js';
 import { config, reloadConfig } from './server/config.js';
 import { checkGeminiStatus } from './server/embeddings.js';
-import { cleanApiKey, getBackendEnvStatus, saveGeminiApiKeyToEnvLocal, saveQdrantConfigToEnvLocal } from './server/env.js';
+import {
+  cleanApiKey,
+  getBackendEnvStatus,
+  saveGeminiApiKeyToEnvLocal,
+  savePineconeConfigToEnvLocal,
+  saveQdrantConfigToEnvLocal,
+} from './server/env.js';
 import { GoogleGenAI } from '@google/genai';
+import { Pinecone } from '@pinecone-database/pinecone';
 import { QdrantClient } from '@qdrant/js-client-rest';
 import {
   processAndIndexDocument,
@@ -19,9 +26,14 @@ import {
 } from './server/indexer.js';
 import { jobManager } from './server/jobManager.js';
 import { renderSinglePageThumbnailOnDemand } from './server/pdfMultimodal.js';
+import { extractPineconeDenseFieldInfo, pineconeStore } from './server/pinecone.js';
 import { normalizeQdrantUrl, qdrantStore } from './server/qdrant.js';
 import { resolveRetrievalConfig, runHybridRAGQuery } from './server/ragPipeline.js';
 import { storage } from './server/storage.js';
+import {
+  deleteVectorsFromConfiguredStores,
+  getVectorBackendStatuses,
+} from './server/vectorStore.js';
 import type { EngineeringDoc, PipelinePerformanceConfig, RetrievalDiagnostics } from './server/types.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -193,12 +205,132 @@ app.post('/api/config/qdrant', async (req, res) => {
   }
 });
 
+// Save & validate PINECONE_API_KEY / PINECONE_INDEX_NAME / PINECONE_HOST securely server-side into .env.local (never echoes secret key)
+app.post('/api/config/pinecone', async (req, res) => {
+  try {
+    const rawApiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
+    const rawIndexName =
+      typeof req.body?.indexName === 'string' && req.body.indexName.trim()
+        ? req.body.indexName.trim()
+        : config.pineconeIndexName || 'apexeng';
+    const rawHost =
+      typeof req.body?.host === 'string' ? req.body.host.trim().replace(/\/+$/, '') : config.pineconeHost || '';
+    const rawNamespace = typeof req.body?.namespace === 'string' ? req.body.namespace.trim() : '';
+
+    if (rawApiKey && /^https?:\/\//i.test(rawApiKey)) {
+      return res.status(400).json({
+        success: false,
+        error:
+          'You pasted a Pinecone Index Host URL (https://...) into API Key. Put that URL in Index Host and paste your pcsk_... key from Pinecone Console -> API Keys.',
+      });
+    }
+
+    const effectiveApiKey = rawApiKey || config.pineconeApiKey;
+    if (!effectiveApiKey) {
+      return res.status(400).json({
+        success: false,
+        error: 'A valid Pinecone API key (pcsk_...) is required.',
+      });
+    }
+    if (rawHost && !/^https?:\/\//i.test(rawHost)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Pinecone Host must be a valid https:// index host URL.',
+      });
+    }
+
+    const testClient = new Pinecone({ apiKey: effectiveApiKey });
+    let resolvedHost = rawHost;
+    let actualDimension: number | undefined;
+    let actualMetric: string | undefined;
+
+    try {
+      const model = await Promise.race([
+        testClient.indexes.describe(rawIndexName),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('Pinecone describeIndex timed out after 6000ms')), 6000)
+        ),
+      ]);
+      if (!resolvedHost && model.host) {
+        resolvedHost = /^https?:\/\//i.test(model.host) ? model.host : `https://${model.host}`;
+      }
+      const denseInfo = extractPineconeDenseFieldInfo(model.schema);
+      actualDimension = denseInfo.dimension;
+      actualMetric = denseInfo.metric;
+    } catch (descErr) {
+      if (!resolvedHost) {
+        const msg = descErr instanceof Error ? descErr.message : String(descErr);
+        return res.status(400).json({
+          success: false,
+          error: `Could not verify Pinecone index "${rawIndexName}": ${msg}`,
+        });
+      }
+    }
+
+    try {
+      const idx = testClient.index({
+        name: rawIndexName,
+        host: resolvedHost || undefined,
+        namespace: rawNamespace || undefined,
+      });
+      const stats = await Promise.race([
+        idx.describeIndexStats(),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('Pinecone describeIndexStats timed out after 6000ms')), 6000)
+        ),
+      ]);
+      if (typeof stats.dimension === 'number') {
+        actualDimension = stats.dimension;
+      }
+    } catch (statsErr) {
+      const msg = statsErr instanceof Error ? statsErr.message : String(statsErr);
+      return res.status(400).json({
+        success: false,
+        error: `Could not connect to Pinecone host ${resolvedHost || rawIndexName}: ${msg}`,
+      });
+    }
+
+    if (typeof actualDimension === 'number' && actualDimension !== config.geminiEmbeddingDim) {
+      return res.status(400).json({
+        success: false,
+        error: `Pinecone index "${rawIndexName}" has ${actualDimension} dimensions, but ApexEng uses ${config.geminiEmbeddingModel} (${config.geminiEmbeddingDim} dimensions).`,
+      });
+    }
+    if (actualMetric && actualMetric !== 'cosine') {
+      return res.status(400).json({
+        success: false,
+        error: `Pinecone index "${rawIndexName}" uses metric "${actualMetric}", expected "cosine".`,
+      });
+    }
+
+    savePineconeConfigToEnvLocal({
+      apiKey: rawApiKey || undefined,
+      indexName: rawIndexName,
+      host: resolvedHost || undefined,
+      namespace: rawNamespace || undefined,
+    });
+    reloadConfig();
+    pineconeStore.clearCache();
+
+    const vectorStore = await getVectorBackendStatuses();
+    return res.json({
+      success: vectorStore.pinecone.connected,
+      pinecone: vectorStore.pinecone,
+      vectorStore,
+      savedTo: getBackendEnvStatus().recommendedEnvFile,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to configure Pinecone';
+    return res.status(500).json({ success: false, error: msg });
+  }
+});
+
 // Detailed configuration status endpoint
 app.get('/api/config/status', async (req, res) => {
   const forceProbe = req.query.probe === '1' || req.query.probe === 'true';
-  const [gemini, qdrant] = await Promise.all([
+  const [gemini, vectorStore] = await Promise.all([
     checkGeminiStatus(forceProbe),
-    qdrantStore.getStatus(),
+    getVectorBackendStatuses(),
   ]);
 
   res.json({
@@ -207,7 +339,9 @@ app.get('/api/config/status', async (req, res) => {
     environment: config.nodeEnv,
     env: getBackendEnvStatus(),
     gemini,
-    qdrant,
+    pinecone: vectorStore.pinecone,
+    qdrant: vectorStore.qdrant,
+    vectorStore,
     configInstructions:
       gemini.state === 'KEY_MISSING' || gemini.state === 'KEY_INVALID'
         ? `Add GEMINI_API_KEY="YOUR_KEY" to ${gemini.configSources.recommendedEnvFile} (or .env) and click Resume.`
@@ -301,13 +435,13 @@ app.get('/api/diagnostics/gemini', async (_req, res) => {
   });
 });
 
-// Dedicated Safe Gemini, Environment, Qdrant & Pipeline Diagnostics Endpoint
+// Dedicated Safe Gemini, Environment, Pinecone, Qdrant & Pipeline Diagnostics Endpoint
 app.get('/api/diagnostics', async (_req, res) => {
   reloadConfig();
   const envStatus = getBackendEnvStatus();
-  const [gemini, qdrantStatus] = await Promise.all([
+  const [gemini, vectorStore] = await Promise.all([
     checkGeminiStatus(true),
-    qdrantStore.getStatus(),
+    getVectorBackendStatuses(),
   ]);
   const bm25Stats = bm25Index.getStats();
   const docs = storage.getDocuments();
@@ -323,11 +457,16 @@ app.get('/api/diagnostics', async (_req, res) => {
     geminiAuthSucceeded: gemini.authOk,
     embeddingModelAvailable: gemini.embeddingModelStatus.available,
     visionModelAvailable: gemini.visionModelStatus.available,
-    qdrantConnected: qdrantStatus.connected,
+    vectorDbConnected: vectorStore.connected,
+    activeVectorProvider: vectorStore.activeProvider,
+    pineconeConnected: vectorStore.pinecone.connected,
+    qdrantConnected: vectorStore.qdrant.connected,
     envLoadedCorrectly: envStatus.envLoadedCorrectly,
     env: envStatus,
     gemini,
-    qdrant: qdrantStatus,
+    pinecone: vectorStore.pinecone,
+    qdrant: vectorStore.qdrant,
+    vectorStore,
     bm25: bm25Stats,
     documents: {
       total: docs.length,
@@ -347,16 +486,23 @@ app.get('/api/diagnostics', async (_req, res) => {
 // Comprehensive Health & System Diagnostics
 app.get('/api/health', async (req, res) => {
   const forceProbe = req.query.probe === '1' || req.query.probe === 'true';
-  const [gemini, qdrantStatus] = await Promise.all([
+  if (forceProbe) {
+    reloadConfig();
+    pineconeStore.clearCache();
+  }
+  const [gemini, vectorStore] = await Promise.all([
     checkGeminiStatus(forceProbe),
-    qdrantStore.getStatus(),
+    getVectorBackendStatuses(),
   ]);
+  const qdrantStatus = vectorStore.qdrant;
+  const pineconeStatus = vectorStore.pinecone;
   const bm25Stats = bm25Index.getStats();
   const docs = storage.getDocuments();
   const chunks = storage.getChunks();
   const visualAssets = storage.getVisualAssets();
 
-  const isHealthy = qdrantStatus.connected && gemini.state === 'CONNECTED';
+  const isHealthy = vectorStore.connected && gemini.state === 'CONNECTED';
+  const activeVecLabel = vectorStore.activeProvider === 'pinecone' ? 'Pinecone' : 'Qdrant';
 
   const pendingJobs = docs
     .filter(
@@ -367,18 +513,18 @@ app.get('/api/health', async (req, res) => {
     .map((d) => {
       const pendingStages: string[] = [];
       if (!d.bm25Indexed) pendingStages.push('Text & BM25');
-      if (qdrantStatus.connected && config.geminiApiKey && !d.textIndexed) {
-        pendingStages.push('Embeddings & Qdrant');
+      if (vectorStore.connected && config.geminiApiKey && !d.textIndexed) {
+        pendingStages.push(`Embeddings & ${activeVecLabel}`);
       }
       if (
-        qdrantStatus.connected &&
+        vectorStore.connected &&
         config.geminiApiKey &&
         d.multimodalStatus !== 'completed' &&
         d.multimodalStatus !== 'skipped'
       ) {
         pendingStages.push('Multimodal Visuals');
       }
-      if (d.stageErrors?.embeddingsGenerated && !pendingStages.includes('Embeddings & Qdrant')) {
+      if (d.stageErrors?.embeddingsGenerated && !pendingStages.includes(`Embeddings & ${activeVecLabel}`)) {
         pendingStages.push('Embeddings Retry');
       }
       return {
@@ -398,7 +544,9 @@ app.get('/api/health', async (req, res) => {
     environment: config.nodeEnv,
     timestamp: new Date().toISOString(),
     gemini,
+    pinecone: pineconeStatus,
     qdrant: qdrantStatus,
+    vectorStore,
     bm25: bm25Stats,
     documents: {
       total: docs.length,
@@ -410,7 +558,7 @@ app.get('/api/health', async (req, res) => {
           d.bm25Indexed &&
           !d.textIndexed &&
           (Boolean(d.stageErrors?.embeddingsGenerated) ||
-            (Boolean(config.geminiApiKey) && qdrantStatus.connected))
+            (Boolean(config.geminiApiKey) && vectorStore.connected))
       ).length,
       multimodalComplete: docs.filter((d) => d.multimodalStatus === 'completed').length,
       processing: docs.filter((d) =>
@@ -432,7 +580,7 @@ app.get('/api/health', async (req, res) => {
       failed: docs.filter((d) => d.status === 'failed').length,
       totalChunks: chunks.length,
       totalVisualAssets: visualAssets.length,
-      totalVectors: qdrantStatus.pointsCount,
+      totalVectors: vectorStore.pointsCount,
     },
     pendingJobs,
     storage: {
@@ -809,6 +957,7 @@ app.post('/api/documents/:id/reindex', async (req, res) => {
     'retry_failed_pages',
     'retry_embeddings',
     'retry_qdrant',
+    'retry_vectors',
     'retry_vision',
     'full',
   ];
@@ -824,7 +973,8 @@ app.post('/api/documents/:id/reindex', async (req, res) => {
 
   // Reload .env / .env.local and validate Gemini credentials before resuming incomplete stages
   reloadConfig();
-  const geminiStatus = mode !== 'retry_qdrant' ? await checkGeminiStatus(true) : undefined;
+  const geminiStatus =
+    mode !== 'retry_qdrant' && mode !== 'retry_vectors' ? await checkGeminiStatus(true) : undefined;
 
   if (req.body?.sync === true) {
     const updated = await processAndIndexDocument(doc.id, pdfBuffer, {
@@ -872,11 +1022,9 @@ app.delete('/api/documents/:id', async (req, res) => {
 
     jobManager.cancelByDocId(id);
 
-    let vectorCleanupWarning: string | undefined;
-    try {
-      await qdrantStore.deleteByDocId(id);
-    } catch (err) {
-      vectorCleanupWarning = err instanceof Error ? err.message : String(err);
+    const warnings = await deleteVectorsFromConfiguredStores(id);
+    const vectorCleanupWarning = warnings.length > 0 ? warnings.join(' | ') : undefined;
+    if (vectorCleanupWarning) {
       console.warn(`[Delete] Vector cleanup warning for ${id}:`, vectorCleanupWarning);
     }
 
@@ -963,13 +1111,15 @@ app.post('/api/rag/query', async (req, res) => {
 
 // Diagnostics & Configuration Inspection
 app.get('/api/rag/diagnostics', async (_req, res) => {
-  const qdrant = await qdrantStore.getStatus();
+  const vectorStore = await getVectorBackendStatuses();
   res.json({
     success: true,
     defaults: resolveRetrievalConfig(),
     pipelineDefaults: resolvePipelineConfig(),
     bm25: bm25Index.getStats(),
-    qdrant,
+    pinecone: vectorStore.pinecone,
+    qdrant: vectorStore.qdrant,
+    vectorStore,
     lastQuery: lastQueryDiagnostics,
   });
 });
@@ -1005,15 +1155,17 @@ async function startServer() {
           config.envFilesLoaded.length > 0 ? config.envFilesLoaded.join(', ') : 'none'
         } | Gemini Key: ${config.geminiApiKey ? 'configured' : 'MISSING'} | Model: ${
           config.geminiModel
-        } | Embedding: ${config.geminiEmbeddingModel} (${config.geminiEmbeddingDim}d) | Qdrant: ${
+        } | Embedding: ${config.geminiEmbeddingModel} (${config.geminiEmbeddingDim}d) | Vector Provider: ${
+          config.vectorDbProvider
+        } | Pinecone: ${config.pineconeIndexName} (${config.pineconeApiKey ? 'key set' : 'no key'}) | Qdrant: ${
           config.qdrantUrl
         }/${config.qdrantCollection}`
       );
-      // Run non-blocking startup diagnostics for Gemini API & Qdrant connection
-      void Promise.all([checkGeminiStatus(true), qdrantStore.getStatus()])
-        .then(([g, q]) => {
+      // Run non-blocking startup diagnostics for Gemini API, Pinecone & Qdrant connections
+      void Promise.all([checkGeminiStatus(true), getVectorBackendStatuses()])
+        .then(([g, v]) => {
           console.log(
-            `[Startup Probe] Gemini=${g.state} (embed=${g.embeddingModelStatus.available ? 'OK' : 'UNAVAILABLE'}, vision=${g.visionModelStatus.available ? 'OK' : 'UNAVAILABLE'}) | Qdrant=${q.connected ? `OK (${q.pointsCount} pts)` : `UNAVAILABLE (${q.error || 'offline'})`}`
+            `[Startup Probe] Gemini=${g.state} (embed=${g.embeddingModelStatus.available ? 'OK' : 'UNAVAILABLE'}, vision=${g.visionModelStatus.available ? 'OK' : 'UNAVAILABLE'}) | ActiveVector=${v.activeProvider} (${v.connected ? `OK, ${v.pointsCount} vecs` : 'OFFLINE'}) | Pinecone=${v.pinecone.connected ? `OK (${v.pinecone.pointsCount} vecs, ${v.pinecone.vectorDimensions ?? '?'}d)` : `OFFLINE (${v.pinecone.error || 'unconfigured'})`} | Qdrant=${v.qdrant.connected ? `OK (${v.qdrant.pointsCount} pts)` : `OFFLINE (${v.qdrant.error || 'offline'})`}`
           );
           if (g.state === 'KEY_MISSING') {
             console.log(

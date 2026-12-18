@@ -124,7 +124,9 @@ export const DiagnosticsPanel: React.FC<DiagnosticsPanelProps> = ({
                     : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
                 }`}
               >
-                {pipelineSummary.retrievalMode === 'hybrid' ? 'Hybrid BM25 + Vector' : 'BM25 Fallback Mode'}
+                {pipelineSummary.retrievalMode === 'hybrid'
+                  ? `Hybrid BM25 + ${stages.vectorRetrieval.provider === 'pinecone' ? 'Pinecone' : stages.vectorRetrieval.provider === 'qdrant' ? 'Qdrant' : 'Vector'}`
+                  : 'BM25 Fallback Mode'}
               </span>
             </div>
           )}
@@ -225,12 +227,22 @@ export const DiagnosticsPanel: React.FC<DiagnosticsPanelProps> = ({
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-medium text-slate-200 flex items-center space-x-1.5">
                   <Database className="w-3.5 h-3.5 text-cyan-400" />
-                  <span>4. Qdrant Vector</span>
+                  <span>
+                    4.{' '}
+                    {stages.vectorRetrieval.provider === 'pinecone'
+                      ? 'Pinecone Vector'
+                      : stages.vectorRetrieval.provider === 'qdrant'
+                        ? 'Qdrant Vector'
+                        : 'Vector Search'}
+                  </span>
                 </span>
                 <StatusBadge status={stages.vectorRetrieval.status} />
               </div>
               <div className="text-[10px] text-slate-400 space-y-0.5">
-                <div>Collection: {stages.vectorRetrieval.collection}</div>
+                <div>
+                  {stages.vectorRetrieval.provider === 'pinecone' ? 'Index' : 'Target'}:{' '}
+                  {stages.vectorRetrieval.collection}
+                </div>
                 <div>
                   Hits: {stages.vectorRetrieval.candidateCount} • Top:{' '}
                   {stages.vectorRetrieval.topScore.toFixed(3)}

@@ -73,10 +73,13 @@ export interface DocumentCheckpoint {
   multimodalChunkingDone: boolean;
   multimodalBm25Done: boolean;
   multimodalComplete?: boolean;
-  // Shared Chunk/Embedding/Qdrant Caches
+  // Shared Chunk/Embedding/Vector Checkpoints (Qdrant & Pinecone tracked independently)
   embeddedChunkIds: string[];
   embeddingsByChunkId: Record<string, number[]>;
   qdrantUpsertedChunkIds: string[];
+  pineconeUpsertedChunkIds?: string[];
+  textPineconeDone?: boolean;
+  activeVectorProvider?: 'pinecone' | 'qdrant';
   timingsMs: Record<string, number>;
   stageErrors?: Partial<Record<keyof DocumentStageStatuses, StageErrorInfo>>;
   lastError?: StageErrorInfo;

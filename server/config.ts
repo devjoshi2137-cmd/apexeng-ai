@@ -62,7 +62,30 @@ function buildConfigSnapshot() {
     geminiEmbeddingModel: (process.env.GEMINI_EMBEDDING_MODEL || 'gemini-embedding-001').trim(),
     geminiEmbeddingDim: parseIntEnv('GEMINI_EMBEDDING_DIM', 768),
 
-    // Qdrant Vector Database Configuration
+    // Active Vector Database Provider Selection ('auto' | 'pinecone' | 'qdrant')
+    vectorDbProvider: ((process.env.VECTOR_DB_PROVIDER || 'auto').trim().toLowerCase() as
+      | 'auto'
+      | 'pinecone'
+      | 'qdrant'),
+
+    // Pinecone Vector Database Configuration (Server-side only)
+    pineconeApiKey: (() => {
+      const cleaned = cleanApiKey(process.env.PINECONE_API_KEY);
+      return cleaned && !/^https?:\/\//i.test(cleaned) ? cleaned : '';
+    })(),
+    pineconeKeyLooksLikeUrl: /^https?:\/\//i.test(
+      (process.env.PINECONE_API_KEY || '').trim().replace(/^["']|["']$/g, '').trim()
+    ),
+    pineconeRawKeyUrlHint: /^https?:\/\//i.test(
+      (process.env.PINECONE_API_KEY || '').trim().replace(/^["']|["']$/g, '').trim()
+    )
+      ? (process.env.PINECONE_API_KEY || '').trim().replace(/^["']|["']$/g, '').replace(/\/+$/, '').trim()
+      : '',
+    pineconeIndexName: (process.env.PINECONE_INDEX_NAME || 'apexeng').trim().replace(/^["']|["']$/g, '').trim(),
+    pineconeHost: (process.env.PINECONE_HOST || '').trim().replace(/^["']|["']$/g, '').replace(/\/+$/, '').trim(),
+    pineconeNamespace: (process.env.PINECONE_NAMESPACE || '').trim().replace(/^["']|["']$/g, '').trim(),
+
+    // Qdrant Vector Database Configuration (Preserved; never deleted)
     qdrantUrl: (process.env.QDRANT_URL || 'http://localhost:6333').trim(),
     qdrantApiKey: (process.env.QDRANT_API_KEY || '').trim() || undefined,
     qdrantCollection: (process.env.QDRANT_COLLECTION || 'apexeng_engineering_chunks').trim(),

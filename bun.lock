@@ -7,6 +7,7 @@
       "dependencies": {
         "@google/genai": "^2.4.0",
         "@napi-rs/canvas": "^1.2.1",
+        "@pinecone-database/pinecone": "^10.0.0",
         "@qdrant/js-client-rest": "^1.20.0",
         "@tailwindcss/vite": "^4.3.3",
         "@types/katex": "^0.16.8",
@@ -127,6 +128,8 @@
     "@napi-rs/canvas-win32-x64-msvc": ["@napi-rs/canvas-win32-x64-msvc@1.2.1", "", { "os": "win32", "cpu": "x64" }, "sha512-oPzPLrFlox/NAcqVVT8mHaXF0FsQ2XXX3nWy/l5yV/NksxBf9V/nnCes+O5fz+xzzwDNVjL5EOk7+siz5HmfCA=="],
 
     "@oxc-project/types": ["@oxc-project/types@0.160.0", "", {}, "sha512-gw4k9syEmnckbOgw2A2FU1TBDdX9hfwV9jEn/uio65pguPzwWiXQS3OIJDMEhv9m06tj9XiEe6RoD0YA+LgreA=="],
+
+    "@pinecone-database/pinecone": ["@pinecone-database/pinecone@10.0.0", "", {}, "sha512-aHCkNeSs2Li1uq4Sa8E/PmaYlKwbg/7mSlCnZ0YJWjZrAM+YYBnmFS6W1iAoDjZPGuXKBfLrydFT/9w8GBbiwg=="],
 
     "@protobufjs/aspromise": ["@protobufjs/aspromise@1.1.2", "", {}, "sha512-j+gKExEuLmKwvz3OgROXtrJ2UG2x8Ch2YZUxahh+s1F2HZ+wAceUNLkvy6zKCPVRkU++ZWQrdxsUeQXmcg4uoQ=="],
 

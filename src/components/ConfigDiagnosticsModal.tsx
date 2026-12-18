@@ -22,6 +22,12 @@ interface ConfigDiagnosticsModalProps {
   isProbing: boolean;
   onProbe: () => void;
   onSaveGeminiKey: (apiKey: string) => Promise<{ ok: boolean; error?: string }>;
+  onSavePineconeConfig?: (params: {
+    apiKey?: string;
+    indexName: string;
+    host?: string;
+    namespace?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
   onSaveQdrantConfig?: (params: {
     url: string;
     apiKey?: string;
@@ -70,6 +76,7 @@ export const ConfigDiagnosticsModal: React.FC<ConfigDiagnosticsModalProps> = ({
   isProbing,
   onProbe,
   onSaveGeminiKey,
+  onSavePineconeConfig,
   onSaveQdrantConfig,
   onRetryDoc,
   onClose,
@@ -77,10 +84,44 @@ export const ConfigDiagnosticsModal: React.FC<ConfigDiagnosticsModalProps> = ({
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [isSavingKey, setIsSavingKey] = useState(false);
   const [saveKeyFeedback, setSaveKeyFeedback] = useState<{ ok: boolean; message: string } | null>(null);
+  const [pineconeIndexInput, setPineconeIndexInput] = useState(
+    health?.pinecone?.indexName || 'apexeng'
+  );
+  const [pineconeHostInput, setPineconeHostInput] = useState(
+    health?.pinecone?.host || ''
+  );
+  const [pineconeKeyInput, setPineconeKeyInput] = useState('');
+  const [isSavingPinecone, setIsSavingPinecone] = useState(false);
+  const [savePineconeFeedback, setSavePineconeFeedback] = useState<{ ok: boolean; message: string } | null>(null);
   const [qdrantUrlInput, setQdrantUrlInput] = useState('');
   const [qdrantKeyInput, setQdrantKeyInput] = useState('');
   const [isSavingQdrant, setIsSavingQdrant] = useState(false);
   const [saveQdrantFeedback, setSaveQdrantFeedback] = useState<{ ok: boolean; message: string } | null>(null);
+
+  const handleSavePineconeSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onSavePineconeConfig || !pineconeIndexInput.trim() || isSavingPinecone) return;
+    setIsSavingPinecone(true);
+    setSavePineconeFeedback(null);
+    const res = await onSavePineconeConfig({
+      apiKey: pineconeKeyInput.trim() || undefined,
+      indexName: pineconeIndexInput.trim(),
+      host: pineconeHostInput.trim() || undefined,
+    });
+    setIsSavingPinecone(false);
+    if (res.ok) {
+      setPineconeKeyInput('');
+      setSavePineconeFeedback({
+        ok: true,
+        message: 'Pinecone verified & connected (768d cosine)! Click Resume on pending PDFs to upsert vectors.',
+      });
+    } else {
+      setSavePineconeFeedback({
+        ok: false,
+        message: res.error || 'Failed to connect to Pinecone.',
+      });
+    }
+  };
 
   const handleSaveQdrantSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -127,7 +168,9 @@ export const ConfigDiagnosticsModal: React.FC<ConfigDiagnosticsModalProps> = ({
     }
   };
   const g = health?.gemini;
+  const pc = health?.pinecone;
   const q = health?.qdrant;
+  const vs = health?.vectorStore;
   const b = health?.bm25;
   const d = health?.documents;
   const pendingJobs = health?.pendingJobs || [];
@@ -150,7 +193,7 @@ export const ConfigDiagnosticsModal: React.FC<ConfigDiagnosticsModalProps> = ({
                 System Configuration &amp; Pipeline Diagnostics
               </h2>
               <p className="text-[11px] text-slate-400">
-                Live health verification for Express backend, Gemini API &amp; models, Qdrant vector DB, BM25 index, and pending tasks.
+                Live health verification for Express backend, Gemini API &amp; models, Pinecone &amp; Qdrant vector DBs, BM25 index, and pending tasks.
               </p>
             </div>
           </div>
@@ -359,28 +402,125 @@ export const ConfigDiagnosticsModal: React.FC<ConfigDiagnosticsModalProps> = ({
             </div>
           </div>
 
-          {/* 6-8 Row: Qdrant Connection, Collection Status, BM25 Index */}
+          {/* 6-8 Row: Pinecone Connection, Qdrant Fallback, BM25 Index */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
-            {/* 6. Qdrant Connection */}
+            {/* 6. Pinecone Connection */}
+            <div className="rounded-xl border border-slate-800 bg-slate-900/55 p-4 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-white flex items-center space-x-1.5">
+                  <Database className="w-4 h-4 text-cyan-400" />
+                  <span>6. Pinecone Vector DB</span>
+                </span>
+                <StatusPill
+                  ok={Boolean(pc?.connected)}
+                  warn={Boolean(!pc?.connected && !pc?.configured)}
+                  label={
+                    pc?.connected
+                      ? `${pc.pointsCount} Vecs`
+                      : pc?.configured
+                        ? 'Offline'
+                        : 'Not Configured'
+                  }
+                />
+              </div>
+              <div className="text-[11px] text-slate-400 space-y-0.5">
+                <div>
+                  Index: <span className="text-slate-200 font-mono">{pc?.indexName || 'apexeng'}</span> • Dims:{' '}
+                  <span className="text-slate-200 font-mono">
+                    {pc?.vectorDimensions ?? g?.embeddingDimensions ?? 768}d
+                  </span>{' '}
+                  ({pc?.metric || 'cosine'})
+                </div>
+                {pc?.host && (
+                  <div className="font-mono text-[10px] text-slate-400 truncate" title={pc.host}>
+                    {pc.host}
+                  </div>
+                )}
+              </div>
+              {pc?.error && <p className="text-[11px] text-red-300/90 break-words">{pc.error}</p>}
+              {!pc?.connected && (
+                <p className="text-[10px] text-amber-300/90 leading-snug">
+                  Set <code className="text-amber-200">PINECONE_API_KEY</code> (<code className="text-amber-200">pcsk_...</code>),{' '}
+                  <code className="text-amber-200">PINECONE_INDEX_NAME</code> &amp;{' '}
+                  <code className="text-amber-200">PINECONE_HOST</code> in Render Env Vars (or test below).
+                </p>
+              )}
+              {onSavePineconeConfig && (
+                <form onSubmit={(e) => void handleSavePineconeSubmit(e)} className="pt-1 space-y-1.5">
+                  <div className="flex items-center space-x-1">
+                    <input
+                      type="text"
+                      value={pineconeIndexInput}
+                      onChange={(e) => setPineconeIndexInput(e.target.value)}
+                      placeholder="Index name (e.g. apexeng)"
+                      className="w-28 bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-[10px] text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500"
+                    />
+                    <input
+                      type="text"
+                      value={pineconeHostInput}
+                      onChange={(e) => setPineconeHostInput(e.target.value)}
+                      placeholder="https://apexeng-...pinecone.io"
+                      className="flex-1 min-w-0 bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-[10px] text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500"
+                    />
+                  </div>
+                  <div className="flex items-center space-x-1">
+                    <input
+                      type="password"
+                      value={pineconeKeyInput}
+                      onChange={(e) => setPineconeKeyInput(e.target.value)}
+                      placeholder={pc?.configured ? 'Update pcsk_... key (optional)' : 'Pinecone API Key (pcsk_...)'}
+                      autoComplete="off"
+                      className="flex-1 min-w-0 bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-[10px] text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500"
+                    />
+                    <button
+                      type="submit"
+                      disabled={isSavingPinecone || !pineconeIndexInput.trim()}
+                      className="px-2 py-1 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white text-[10px] font-semibold shrink-0"
+                    >
+                      {isSavingPinecone ? '...' : 'Connect'}
+                    </button>
+                  </div>
+                  {savePineconeFeedback && (
+                    <div
+                      className={`text-[10px] leading-snug ${
+                        savePineconeFeedback.ok ? 'text-emerald-300' : 'text-red-300'
+                      }`}
+                    >
+                      {savePineconeFeedback.message}
+                    </div>
+                  )}
+                </form>
+              )}
+            </div>
+
+            {/* 7. Qdrant Connection (Preserved Fallback Store) */}
             <div className="rounded-xl border border-slate-800 bg-slate-900/55 p-4 space-y-2">
               <div className="flex items-center justify-between">
                 <span className="font-semibold text-white flex items-center space-x-1.5">
                   <Database className="w-4 h-4 text-emerald-400" />
-                  <span>6. Qdrant Connection</span>
+                  <span>7. Qdrant (Fallback)</span>
                 </span>
                 <StatusPill
                   ok={Boolean(q?.connected)}
-                  label={q?.connected ? 'Connected' : 'Offline'}
+                  warn={Boolean(!q?.connected && vs?.activeProvider === 'pinecone')}
+                  label={
+                    q?.connected
+                      ? q.collectionExists
+                        ? `${q.pointsCount} Pts`
+                        : 'Connected'
+                      : 'Offline'
+                  }
                 />
               </div>
               <div className="text-[11px] text-slate-400 font-mono break-all">{q?.url || '—'}</div>
+              <div className="text-[11px] text-slate-400 space-y-0.5">
+                <div className="font-mono text-slate-300 truncate">{q?.collection || '—'}</div>
+                <div>
+                  Dims: <span className="text-slate-200">{q?.vectorDimensions ?? g?.embeddingDimensions ?? '—'}</span> • Distance:{' '}
+                  <span className="text-slate-200">{q?.distance || 'Cosine'}</span>
+                </div>
+              </div>
               {q?.error && <p className="text-[11px] text-red-300/90 break-words">{q.error}</p>}
-              {!q?.connected && (
-                <p className="text-[10px] text-amber-300/90 leading-snug">
-                  Set <code className="text-amber-200">QDRANT_URL</code> &amp;{' '}
-                  <code className="text-amber-200">QDRANT_API_KEY</code> in Render Env Vars (or test live below).
-                </p>
-              )}
               {onSaveQdrantConfig && (
                 <form onSubmit={(e) => void handleSaveQdrantSubmit(e)} className="pt-1 space-y-1.5">
                   <input
@@ -418,31 +558,6 @@ export const ConfigDiagnosticsModal: React.FC<ConfigDiagnosticsModalProps> = ({
                   )}
                 </form>
               )}
-            </div>
-
-            {/* 7. Qdrant Collection Status */}
-            <div className="rounded-xl border border-slate-800 bg-slate-900/55 p-4 space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="font-semibold text-white">7. Qdrant Collection</span>
-                <StatusPill
-                  ok={Boolean(q?.connected && q?.collectionExists)}
-                  warn={Boolean(q?.connected && !q?.collectionExists)}
-                  label={
-                    !q?.connected
-                      ? 'Unknown'
-                      : q.collectionExists
-                        ? `${q.pointsCount} Points`
-                        : 'Created On First Upsert'
-                  }
-                />
-              </div>
-              <div className="text-[11px] text-slate-400 space-y-0.5">
-                <div className="font-mono text-slate-200 truncate">{q?.collection || '—'}</div>
-                <div>
-                  Dims: <span className="text-slate-200">{q?.vectorDimensions ?? g?.embeddingDimensions ?? '—'}</span> • Distance:{' '}
-                  <span className="text-slate-200">{q?.distance || 'Cosine'}</span>
-                </div>
-              </div>
             </div>
 
             {/* 8. BM25 Index Status */}
@@ -496,7 +611,13 @@ export const ConfigDiagnosticsModal: React.FC<ConfigDiagnosticsModalProps> = ({
                 <div className="text-sm font-bold text-amber-300">{d?.embeddingsPending ?? 0}</div>
               </div>
               <div className="rounded-lg bg-slate-950 border border-slate-800 p-2">
-                <div className="text-[10px] text-slate-500">Qdrant Vectors</div>
+                <div className="text-[10px] text-slate-500">
+                  {vs?.activeProvider === 'pinecone'
+                    ? 'Pinecone Vectors'
+                    : vs?.activeProvider === 'qdrant'
+                      ? 'Qdrant Vectors'
+                      : 'Stored Vectors'}
+                </div>
                 <div className="text-sm font-bold text-emerald-400">{d?.totalVectors ?? 0}</div>
               </div>
               <div className="rounded-lg bg-slate-950 border border-slate-800 p-2">

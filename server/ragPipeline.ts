@@ -4,6 +4,7 @@ import { bm25Index } from './bm25.js';
 import { classifyChunkRole, isTocLikeText } from './chunker.js';
 import { config } from './config.js';
 import { generateQueryEmbedding, getGeminiClient } from './embeddings.js';
+import { PINECONE_INFERENCE_EMBED_MODEL, pineconeStore } from './pinecone.js';
 import { selectActiveVectorStore } from './vectorStore.js';
 import { storage } from './storage.js';
 import type {
@@ -976,50 +977,41 @@ export async function runHybridRAGQuery(params: {
     };
   }
 
-  // Run Stage 2 (Query Embedding — skipped instantly if docs have 0 vectors!), Stage 3 (BM25), and Vector Store Selection in PARALLEL!
-  const anyDocsHaveVectors = targetDocs.some((d) => d.textIndexed || d.embeddedChunkCount > 0);
-  let queryVector: number[] | null = null;
+  // Run Stage 2 (model-matched Query Embedding in parallel!), Stage 3 (BM25), and Vector Store Selection in PARALLEL!
+  const vectorDocs = targetDocs.filter((d) => d.textIndexed || d.embeddedChunkCount > 0);
+  const anyDocsHaveVectors = vectorDocs.length > 0;
+  const llamaDocs = vectorDocs.filter((d) => d.embeddingModel === PINECONE_INFERENCE_EMBED_MODEL);
+  const geminiDocs = vectorDocs.filter((d) => d.embeddingModel !== PINECONE_INFERENCE_EMBED_MODEL);
+
+  let geminiQueryVector: number[] | null = null;
+  let llamaQueryVector: number[] | null = null;
+  let geminiEmbedErr: string | undefined;
+  let llamaEmbedErr: string | undefined;
   let bm25Candidates: BM25Candidate[] = [];
   const parallelPrepStart = Date.now();
 
-  const embedTask = !config.geminiApiKey || !anyDocsHaveVectors
-    ? Promise.resolve().then(() => {
-        diagnostics.stages.queryEmbedding = {
-          status: 'skipped',
-          latencyMs: 0,
-          model: config.geminiEmbeddingModel,
-          dimensions: config.geminiEmbeddingDim,
-          embeddingMode: 'gemini-text-over-grounded-visual-descriptions',
-          error: !config.geminiApiKey
-            ? 'GEMINI_API_KEY is not configured — query embedding skipped (running BM25 lexical search).'
-            : 'Skipped query embedding because selected document(s) have no vector records yet (BM25 ready).',
-          details: {},
-        };
-      })
-    : generateQueryEmbedding(qu.expandedQuery)
-        .then((emb) => {
-          queryVector = emb.vector;
-          diagnostics.stages.queryEmbedding = {
-            status: 'success',
-            latencyMs: Date.now() - parallelPrepStart,
-            model: emb.model,
-            dimensions: emb.dimensions,
-            embeddingMode: 'gemini-text-over-grounded-visual-descriptions',
-            details: { taskType: 'RETRIEVAL_QUERY' },
-          };
-        })
-        .catch((err) => {
-          const msg = err instanceof Error ? err.message : String(err);
-          diagnostics.stages.queryEmbedding = {
-            status: 'failed',
-            latencyMs: Date.now() - parallelPrepStart,
-            model: config.geminiEmbeddingModel,
-            dimensions: config.geminiEmbeddingDim,
-            embeddingMode: 'gemini-text-over-grounded-visual-descriptions',
-            error: msg,
-            details: {},
-          };
-        });
+  const embedGeminiTask =
+    geminiDocs.length > 0 && config.geminiApiKey
+      ? generateQueryEmbedding(qu.expandedQuery)
+          .then((emb) => {
+            geminiQueryVector = emb.vector;
+          })
+          .catch((err) => {
+            geminiEmbedErr = err instanceof Error ? err.message : String(err);
+          })
+      : Promise.resolve();
+
+  const embedLlamaTask =
+    llamaDocs.length > 0 && config.pineconeApiKey
+      ? pineconeStore
+          .embedQueryWithInference(qu.expandedQuery)
+          .then((emb) => {
+            llamaQueryVector = emb.vector;
+          })
+          .catch((err) => {
+            llamaEmbedErr = err instanceof Error ? err.message : String(err);
+          })
+      : Promise.resolve();
 
   const bm25Task = Promise.resolve().then(() => {
     const bm25Start = Date.now();
@@ -1058,12 +1050,58 @@ export async function runHybridRAGQuery(params: {
   });
 
   const vectorSelectTask = selectActiveVectorStore();
-  const [, , vectorSelection] = await Promise.all([embedTask, bm25Task, vectorSelectTask]);
+  const [, , , vectorSelection] = await Promise.all([
+    embedGeminiTask,
+    embedLlamaTask,
+    bm25Task,
+    vectorSelectTask,
+  ]);
 
-  // Stage 4: Vector Retrieval (Pinecone or Qdrant via unified router)
+  const queryEmbedLatency = Date.now() - parallelPrepStart;
+  const activeQueryModels = [
+    ...(llamaQueryVector ? [PINECONE_INFERENCE_EMBED_MODEL] : []),
+    ...(geminiQueryVector ? [config.geminiEmbeddingModel] : []),
+  ];
+  if (!anyDocsHaveVectors) {
+    diagnostics.stages.queryEmbedding = {
+      status: 'skipped',
+      latencyMs: 0,
+      model: config.geminiEmbeddingModel,
+      dimensions: config.geminiEmbeddingDim,
+      embeddingMode: 'gemini-text-over-grounded-visual-descriptions',
+      error: 'Skipped query embedding because selected document(s) have no vector records yet (BM25 ready).',
+      details: {},
+    };
+  } else if (activeQueryModels.length > 0) {
+    diagnostics.stages.queryEmbedding = {
+      status: 'success',
+      latencyMs: queryEmbedLatency,
+      model: activeQueryModels.join(' + '),
+      dimensions: config.geminiEmbeddingDim,
+      embeddingMode:
+        activeQueryModels.includes(PINECONE_INFERENCE_EMBED_MODEL) && !geminiQueryVector
+          ? 'pinecone-inference-768d'
+          : 'gemini-text-over-grounded-visual-descriptions',
+      details: { taskType: 'RETRIEVAL_QUERY' },
+    };
+  } else {
+    diagnostics.stages.queryEmbedding = {
+      status: !config.geminiApiKey && llamaDocs.length === 0 ? 'skipped' : 'failed',
+      latencyMs: queryEmbedLatency,
+      model: llamaDocs.length > 0 ? PINECONE_INFERENCE_EMBED_MODEL : config.geminiEmbeddingModel,
+      dimensions: config.geminiEmbeddingDim,
+      embeddingMode: 'gemini-text-over-grounded-visual-descriptions',
+      error:
+        llamaEmbedErr ||
+        geminiEmbedErr ||
+        'GEMINI_API_KEY is not configured — query embedding skipped (running BM25 lexical search).',
+      details: {},
+    };
+  }
+
+  // Stage 4: Vector Retrieval (Pinecone or Qdrant via unified router, model-aligned per document)
   let vectorCandidates: VectorCandidate[] = [];
   const vecStart = Date.now();
-  const storeHasVectors = vectorSelection.status.connected && vectorSelection.status.pointsCount > 0;
   const targetLabel =
     vectorSelection.provider === 'pinecone'
       ? `Pinecone index "${vectorSelection.status.indexOrCollection}"`
@@ -1101,15 +1139,15 @@ export async function runHybridRAGQuery(params: {
         distance: vectorSelection.status.distance || 'cosine',
       },
     };
-  } else if (!queryVector) {
+  } else if (!geminiQueryVector && !llamaQueryVector) {
     diagnostics.stages.vectorRetrieval = {
-      status: !config.geminiApiKey ? 'skipped' : 'failed',
+      status: !config.geminiApiKey && llamaDocs.length === 0 ? 'skipped' : 'failed',
       latencyMs: Date.now() - vecStart,
       provider: vectorSelection.provider,
       collection: vectorSelection.status.indexOrCollection,
       candidateCount: 0,
       topScore: 0,
-      error: !config.geminiApiKey
+      error: !config.geminiApiKey && llamaDocs.length === 0
         ? 'GEMINI_API_KEY missing: vector search skipped (no query embedding).'
         : 'Skipped vector search because query embedding generation failed.',
       details: {
@@ -1118,11 +1156,39 @@ export async function runHybridRAGQuery(params: {
     };
   } else {
     try {
-      vectorCandidates = await vectorSelection.store.searchSimilar(queryVector, {
-        docIds: activeDocIds,
-        limit: cfg.vectorTopK,
-        queryText: qu.expandedQuery,
-      });
+      const searchTasks: Array<Promise<VectorCandidate[]>> = [];
+      if (llamaQueryVector && llamaDocs.length > 0 && vectorSelection.provider === 'pinecone') {
+        searchTasks.push(
+          vectorSelection.store.searchSimilar(llamaQueryVector, {
+            docIds: llamaDocs.map((d) => d.id),
+            limit: cfg.vectorTopK,
+            queryText: qu.expandedQuery,
+          })
+        );
+      }
+      if (geminiQueryVector && geminiDocs.length > 0) {
+        searchTasks.push(
+          vectorSelection.store.searchSimilar(geminiQueryVector, {
+            docIds: geminiDocs.map((d) => d.id),
+            limit: cfg.vectorTopK,
+            queryText: qu.expandedQuery,
+          })
+        );
+      }
+      const perModelHits = await Promise.all(searchTasks);
+      const mergedMap = new Map<string, VectorCandidate>();
+      for (const list of perModelHits) {
+        for (const hit of list) {
+          const prev = mergedMap.get(hit.chunkId);
+          if (!prev || hit.score > prev.score) {
+            mergedMap.set(hit.chunkId, hit);
+          }
+        }
+      }
+      vectorCandidates = Array.from(mergedMap.values())
+        .sort((a, b) => b.score - a.score)
+        .slice(0, cfg.vectorTopK)
+        .map((c, idx) => ({ ...c, rank: idx + 1 }));
       if (vectorCandidates.length === 0) {
         diagnostics.stages.vectorRetrieval = {
           status: 'skipped',

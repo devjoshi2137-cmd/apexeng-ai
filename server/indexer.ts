@@ -17,6 +17,7 @@ import {
   extractMultimodalPageAssets,
   type ExtractedVisualRegion,
 } from './pdfMultimodal.js';
+import { PINECONE_INFERENCE_EMBED_MODEL, pineconeStore } from './pinecone.js';
 import { selectActiveVectorStore, type ActiveVectorProvider, type VectorStoreAdapter } from './vectorStore.js';
 import { storage, type DocumentCheckpoint } from './storage.js';
 import type {
@@ -713,7 +714,10 @@ export async function processAndIndexDocument(
           : 'Vector DB';
     const activeVectorStore: VectorStoreAdapter | null = vectorSelection.store;
 
-    if (textChunks.length > 0 && (!config.geminiApiKey || !vectorAvailable || !activeVectorStore)) {
+    if (
+      textChunks.length > 0 &&
+      (!vectorAvailable || !activeVectorStore || (!config.geminiApiKey && vectorSelection.provider !== 'pinecone'))
+    ) {
       if (cp.stageErrors) {
         delete cp.stageErrors.embeddingsGenerated;
         delete cp.stageErrors.qdrantIndexed;
@@ -897,24 +901,56 @@ export async function processAndIndexDocument(
             }
           );
 
-          const embedRes = await generateDocumentEmbeddings(
-            chunksRemainingForVector.map((c) => c.text),
-            existing.name,
-            undefined,
-            {
-              chunkIds: chunksRemainingForVector.map((c) => c.id),
-              existingEmbeddings: cp.embeddingsByChunkId,
-              batchSize: pCfg.embeddingBatchSize,
-              concurrency: pCfg.embeddingConcurrency,
-              maxRetries: pCfg.retryAttempts,
-              failFastOnQuotaCooldown: true,
-              shouldCancel: options?.shouldCancel,
-              onBatchCompleted: (batchEntries) => flushBatchToVectorStore(batchEntries),
-            }
-          );
+          const streamViaPineconeInference = async () => {
+            embedModelUsed = PINECONE_INFERENCE_EMBED_MODEL;
+            embedDimUsed = config.geminiEmbeddingDim;
+            syncProgress(
+              'embedding',
+              'generating_embeddings',
+              32,
+              `Streaming 768d embeddings via Pinecone Inference (${PINECONE_INFERENCE_EMBED_MODEL})...`,
+              {
+                bm25Indexed: true,
+                textIndexed: upsertedList.length > 0,
+                chunkCount: textChunks.length,
+                textChunkCount: denseTextTargetChunks.length,
+                embeddingModel: embedModelUsed,
+              }
+            );
+            const infRes = await pineconeStore.embedPassagesWithInference(
+              chunksRemainingForVector.map((c) => c.text),
+              {
+                chunkIds: chunksRemainingForVector.map((c) => c.id),
+                shouldCancel: options?.shouldCancel,
+                onBatchCompleted: (batchEntries) => flushBatchToVectorStore(batchEntries),
+              }
+            );
+            embedModelUsed = infRes.model;
+            embedDimUsed = infRes.dimensions;
+          };
 
-          embedModelUsed = embedRes.model;
-          embedDimUsed = embedRes.dimensions;
+          if (!config.geminiApiKey && activeVectorProvider === 'pinecone') {
+            await streamViaPineconeInference();
+          } else {
+            const embedRes = await generateDocumentEmbeddings(
+              chunksRemainingForVector.map((c) => c.text),
+              existing.name,
+              undefined,
+              {
+                chunkIds: chunksRemainingForVector.map((c) => c.id),
+                existingEmbeddings: cp.embeddingsByChunkId,
+                batchSize: pCfg.embeddingBatchSize,
+                concurrency: pCfg.embeddingConcurrency,
+                maxRetries: pCfg.retryAttempts,
+                failFastOnQuotaCooldown: true,
+                shouldCancel: options?.shouldCancel,
+                onBatchCompleted: (batchEntries) => flushBatchToVectorStore(batchEntries),
+              }
+            );
+
+            embedModelUsed = embedRes.model;
+            embedDimUsed = embedRes.dimensions;
+          }
           await upsertChain;
           if (upsertError) {
             throw upsertError;
@@ -938,8 +974,66 @@ export async function processAndIndexDocument(
             throw streamErr;
           }
 
-          const finalErr = upsertError || streamErr;
-          const isVecErr = Boolean(upsertError);
+          let finalErr = upsertError || streamErr;
+          let isVecErr = Boolean(upsertError);
+
+          // If Gemini hit 429/rate-limit BEFORE storing any Gemini vectors for this document (0 mixed models!),
+          // automatically embed & store real 768d vectors via Pinecone Inference (llama-text-embed-v2) so Hybrid Search works immediately!
+          if (!isVecErr && isRateLimitError(finalErr) && upsertedList.length === 0 && activeVectorProvider === 'pinecone') {
+            try {
+              upsertChain = Promise.resolve();
+              upsertError = null;
+              embedModelUsed = PINECONE_INFERENCE_EMBED_MODEL;
+              embedDimUsed = config.geminiEmbeddingDim;
+              syncProgress(
+                'embedding',
+                'generating_embeddings',
+                32,
+                `Gemini quota busy — switching cleanly to Pinecone Inference (${PINECONE_INFERENCE_EMBED_MODEL}, 768d)...`,
+                {
+                  bm25Indexed: true,
+                  chunkCount: textChunks.length,
+                  textChunkCount: denseTextTargetChunks.length,
+                  embeddingModel: embedModelUsed,
+                }
+              );
+              const infRes = await pineconeStore.embedPassagesWithInference(
+                chunksRemainingForVector.map((c) => c.text),
+                {
+                  chunkIds: chunksRemainingForVector.map((c) => c.id),
+                  shouldCancel: options?.shouldCancel,
+                  onBatchCompleted: (batchEntries) => flushBatchToVectorStore(batchEntries),
+                }
+              );
+              embedModelUsed = infRes.model;
+              embedDimUsed = infRes.dimensions;
+              await upsertChain;
+              if (upsertError) {
+                throw upsertError;
+              }
+              cp.textEmbeddingsDone = true;
+              cp.textPineconeDone = true;
+              if (cp.stageErrors) {
+                delete cp.stageErrors.embeddingsGenerated;
+                delete cp.stageErrors.qdrantIndexed;
+              }
+              cp.lastError = undefined;
+              cp.timingsMs.textEmbeddings = (cp.timingsMs.textEmbeddings || 0) + (Date.now() - tEmbedAndVec);
+              storage.saveCheckpoint(docId, cp);
+              finalErr = null;
+            } catch (infErr) {
+              await upsertChain.catch(() => {});
+              if (infErr instanceof Error && infErr.message === 'JOB_CANCELLED') {
+                throw infErr;
+              }
+              finalErr = upsertError || infErr;
+              isVecErr = Boolean(upsertError);
+            }
+          }
+
+          if (!finalErr) {
+            // Succeeded via Pinecone Inference fallback — proceed cleanly below!
+          } else {
 
           // If Free-Tier 429 rate limit hit during bulk embedding, keep BM25 + any streamed vectors Search Ready
           // immediately; only auto-schedule background continuation for short TPM cooldowns (not 1,000/day exhaustion).
@@ -1031,6 +1125,7 @@ export async function processAndIndexDocument(
             return pendingDoc!;
           }
           throw finalErr;
+          }
         }
       } else {
         cp.textEmbeddingsDone = true;
@@ -1376,45 +1471,68 @@ export async function processAndIndexDocument(
           }
         );
 
-        const visEmbedRes = await generateDocumentEmbeddings(
-          chunksNeedingVector.map((c) => c.text),
-          existing.name,
-          (completed, total) => {
-            metrics.embeddingsGenerated = textChunks.length + completed;
-            const pct = 91 + (completed / Math.max(1, total)) * 4;
-            syncProgress(
-              metrics.textIndexed ? 'text_indexed' : 'embedding',
-              'indexing_visual_chunks',
-              pct,
-              `Embedding visual/OCR chunks: ${completed} / ${total}...`
-            );
-          },
-          {
-            chunkIds: chunksNeedingVector.map((c) => c.id),
-            existingEmbeddings: cp.embeddingsByChunkId,
-            batchSize: pCfg.embeddingBatchSize,
-            concurrency: pCfg.embeddingConcurrency,
-            maxRetries: pCfg.retryAttempts,
-            shouldCancel: options?.shouldCancel,
-            onBatchCompleted: (batchEntries) => {
-              for (const entry of batchEntries) {
-                cp.embeddingsByChunkId[entry.chunkId] = entry.vector;
-                if (!cp.embeddedChunkIds.includes(entry.chunkId)) {
-                  cp.embeddedChunkIds.push(entry.chunkId);
+        let visVectors: number[][];
+        if (embeddingModelUsed === PINECONE_INFERENCE_EMBED_MODEL && activeVectorProvider === 'pinecone') {
+          const visInfRes = await pineconeStore.embedPassagesWithInference(
+            chunksNeedingVector.map((c) => c.text),
+            {
+              chunkIds: chunksNeedingVector.map((c) => c.id),
+              shouldCancel: options?.shouldCancel,
+              onBatchCompleted: (batchEntries) => {
+                for (const entry of batchEntries) {
+                  cp.embeddingsByChunkId[entry.chunkId] = entry.vector;
+                  if (!cp.embeddedChunkIds.includes(entry.chunkId)) {
+                    cp.embeddedChunkIds.push(entry.chunkId);
+                  }
                 }
-              }
-              storage.saveCheckpoint(docId, cp);
+                storage.saveCheckpoint(docId, cp);
+              },
+            }
+          );
+          visVectors = visInfRes.vectors;
+          embeddingModelUsed = visInfRes.model;
+          embeddingDimUsed = visInfRes.dimensions;
+        } else {
+          const visEmbedRes = await generateDocumentEmbeddings(
+            chunksNeedingVector.map((c) => c.text),
+            existing.name,
+            (completed, total) => {
+              metrics.embeddingsGenerated = textChunks.length + completed;
+              const pct = 91 + (completed / Math.max(1, total)) * 4;
+              syncProgress(
+                metrics.textIndexed ? 'text_indexed' : 'embedding',
+                'indexing_visual_chunks',
+                pct,
+                `Embedding visual/OCR chunks: ${completed} / ${total}...`
+              );
             },
-          }
-        );
-
-        embeddingModelUsed = visEmbedRes.model;
-        embeddingDimUsed = visEmbedRes.dimensions;
+            {
+              chunkIds: chunksNeedingVector.map((c) => c.id),
+              existingEmbeddings: cp.embeddingsByChunkId,
+              batchSize: pCfg.embeddingBatchSize,
+              concurrency: pCfg.embeddingConcurrency,
+              maxRetries: pCfg.retryAttempts,
+              shouldCancel: options?.shouldCancel,
+              onBatchCompleted: (batchEntries) => {
+                for (const entry of batchEntries) {
+                  cp.embeddingsByChunkId[entry.chunkId] = entry.vector;
+                  if (!cp.embeddedChunkIds.includes(entry.chunkId)) {
+                    cp.embeddedChunkIds.push(entry.chunkId);
+                  }
+                }
+                storage.saveCheckpoint(docId, cp);
+              },
+            }
+          );
+          visVectors = visEmbedRes.vectors;
+          embeddingModelUsed = visEmbedRes.model;
+          embeddingDimUsed = visEmbedRes.dimensions;
+        }
 
         await activeVectorStore.upsertDocumentChunks(
           chunksNeedingVector,
-          visEmbedRes.vectors,
-          { model: visEmbedRes.model, dimensions: visEmbedRes.dimensions },
+          visVectors,
+          { model: embeddingModelUsed, dimensions: embeddingDimUsed },
           {
             onBatchStored: (storedIds) => {
               for (const id of storedIds) {

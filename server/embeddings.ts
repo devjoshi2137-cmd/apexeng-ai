@@ -331,7 +331,11 @@ export function parseRetryDelayMs(err: unknown): number | null {
 
 export function isDailyQuotaError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
-  if (/requests per day|EmbedContentRequestsPerDay|PerDayPerUser|daily.*limit/i.test(msg)) {
+  if (
+    /requests per day|EmbedContentRequestsPerDay|PerDayPerUser|daily.*(?:limit|quota)|1,000\/day/i.test(
+      msg
+    )
+  ) {
     return true;
   }
   if (/retry in\s+\d+h/i.test(msg)) return true;

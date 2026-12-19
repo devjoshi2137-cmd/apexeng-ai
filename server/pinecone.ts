@@ -31,6 +31,7 @@ export interface PineconeStatus {
 const MAX_METADATA_TEXT_BYTES = 28_000;
 const DEFAULT_UPSERT_BATCH_SIZE = 96;
 const MIN_UPSERT_BATCH_SIZE = 16;
+export const PINECONE_INFERENCE_EMBED_MODEL = 'llama-text-embed-v2';
 
 function normalizePineconeHost(rawHost: string | undefined): string {
   const cleaned = (rawHost || '')
@@ -657,6 +658,113 @@ class PineconeVectorStore {
 
     this.cachedStatus = null;
     return storedTotal;
+  }
+
+  /**
+   * Generates real 768-dimension dense embeddings via Pinecone Inference (`llama-text-embed-v2`)
+   * without truncation/padding hacks. Used cleanly per-document when Gemini embedding quota is unavailable.
+   */
+  async embedPassagesWithInference(
+    texts: string[],
+    options?: {
+      chunkIds?: string[];
+      shouldCancel?: () => boolean;
+      onBatchCompleted?: (entries: Array<{ chunkId: string; vector: number[] }>) => Promise<void> | void;
+    }
+  ): Promise<{ vectors: number[][]; model: string; dimensions: number }> {
+    const pc = this.getClient();
+    const expectedDim = config.geminiEmbeddingDim;
+    const chunkIds = options?.chunkIds || texts.map((_, i) => String(i));
+    const vectors: number[][] = new Array(texts.length);
+    const BATCH = 24;
+
+    for (let start = 0; start < texts.length; start += BATCH) {
+      if (options?.shouldCancel?.()) {
+        throw new Error('JOB_CANCELLED');
+      }
+      const end = Math.min(texts.length, start + BATCH);
+      const batchTexts = texts.slice(start, end).map((t) => {
+        const cleaned = (t || '').replace(/\s+/g, ' ').trim();
+        return cleaned.length > 6000 ? cleaned.slice(0, 6000) : cleaned || ' ';
+      });
+
+      const resp = await withPineconeRetry(`inference.embed(${batchTexts.length})`, () =>
+        withTimeout(
+          pc.inference.embed({
+            model: PINECONE_INFERENCE_EMBED_MODEL,
+            inputs: batchTexts,
+            parameters: {
+              inputType: 'passage',
+              truncate: 'END',
+              dimension: expectedDim as unknown as string,
+            },
+          }),
+          15_000,
+          'Pinecone inference.embed'
+        )
+      );
+
+      if (!Array.isArray(resp.data) || resp.data.length !== batchTexts.length) {
+        throw new Error(
+          `Pinecone Inference returned ${resp.data?.length ?? 0} vectors for ${batchTexts.length} inputs.`
+        );
+      }
+
+      const entries: Array<{ chunkId: string; vector: number[] }> = [];
+      for (let i = 0; i < resp.data.length; i++) {
+        const emb = resp.data[i];
+        const vec = emb && emb.vectorType === 'dense' && Array.isArray(emb.values) ? emb.values : [];
+        if (vec.length !== expectedDim) {
+          throw new Error(
+            `Pinecone Inference (${PINECONE_INFERENCE_EMBED_MODEL}) returned ${vec.length}d instead of expected ${expectedDim}d.`
+          );
+        }
+        vectors[start + i] = vec;
+        entries.push({ chunkId: chunkIds[start + i], vector: vec });
+      }
+
+      if (options?.onBatchCompleted) {
+        await options.onBatchCompleted(entries);
+      }
+    }
+
+    return { vectors, model: PINECONE_INFERENCE_EMBED_MODEL, dimensions: expectedDim };
+  }
+
+  async embedQueryWithInference(query: string): Promise<{
+    vector: number[];
+    model: string;
+    dimensions: number;
+  }> {
+    const cleaned = query.trim();
+    if (!cleaned) {
+      throw new Error('Cannot embed an empty query.');
+    }
+    const pc = this.getClient();
+    const expectedDim = config.geminiEmbeddingDim;
+    const resp = await withPineconeRetry('inference.embed(query)', () =>
+      withTimeout(
+        pc.inference.embed({
+          model: PINECONE_INFERENCE_EMBED_MODEL,
+          inputs: [cleaned],
+          parameters: {
+            inputType: 'query',
+            truncate: 'END',
+            dimension: expectedDim as unknown as string,
+          },
+        }),
+        6_000,
+        'Pinecone inference.embed(query)'
+      )
+    );
+    const first = resp.data?.[0];
+    const vec = first && first.vectorType === 'dense' && Array.isArray(first.values) ? first.values : [];
+    if (vec.length !== expectedDim) {
+      throw new Error(
+        `Pinecone Inference query embedding dimension ${vec.length} does not match expected ${expectedDim}d.`
+      );
+    }
+    return { vector: vec, model: PINECONE_INFERENCE_EMBED_MODEL, dimensions: expectedDim };
   }
 
   async searchSimilar(

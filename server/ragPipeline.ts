@@ -571,13 +571,16 @@ async function generateContentWithModelFallback(
   for (let pass = 0; pass < 2; pass++) {
     errorsByModel = [];
     for (const model of orderedCandidates) {
+      const effectiveConfig: Record<string, unknown> = /^gemini-2\.5-/i.test(model)
+        ? { thinkingConfig: { thinkingBudget: 0 }, ...generationConfig }
+        : { ...generationConfig };
       try {
         const timeoutMs = timeoutOverrideMs ?? config.geminiTimeoutMs;
         const response = await Promise.race([
           ai.models.generateContent({
             model,
             contents: contents as never,
-            config: generationConfig,
+            config: effectiveConfig,
           }),
           new Promise<never>((_, reject) =>
             setTimeout(
@@ -593,33 +596,32 @@ async function generateContentWithModelFallback(
         const msg = err instanceof Error ? err.message : String(err);
         errorsByModel.push(`${model}: ${msg.slice(0, 180)}`);
 
-        // Some models reject `systemInstruction`, `responseMimeType`, or `thinkingConfig`;
+        // Some models reject `systemInstruction`, `responseMimeType`, `thinkingConfig`, or strict schemas (`400 INVALID_ARGUMENT`);
         // retry immediately on the same model without those unsupported parameters.
         if (
-          (/developer instruction is not enabled/i.test(msg) && generationConfig?.systemInstruction) ||
+          (/developer instruction is not enabled/i.test(msg) && effectiveConfig?.systemInstruction) ||
           (/json mode is not enabled|response_mime_type|response_schema/i.test(msg) &&
-            (generationConfig?.responseMimeType || generationConfig?.responseSchema)) ||
-          (/thinking/i.test(msg) && generationConfig?.thinkingConfig)
+            (effectiveConfig?.responseMimeType || effectiveConfig?.responseSchema)) ||
+          (/400|INVALID_ARGUMENT|thinking/i.test(msg) &&
+            (effectiveConfig?.thinkingConfig || effectiveConfig?.responseSchema || effectiveConfig?.systemInstruction))
         ) {
           try {
-            const strippedConfig = { ...generationConfig };
+            const strippedConfig = { ...effectiveConfig };
             let foldedContents = contents;
-            if (/developer instruction is not enabled/i.test(msg) && strippedConfig.systemInstruction) {
+            delete strippedConfig.thinkingConfig;
+            if (strippedConfig.systemInstruction && /developer instruction|400|INVALID_ARGUMENT/i.test(msg)) {
               const sysText = String(strippedConfig.systemInstruction);
               delete strippedConfig.systemInstruction;
               foldedContents = Array.isArray(contents)
                 ? [{ role: 'user', parts: [{ text: `INSTRUCTIONS:\n${sysText}\n\n` }, ...((contents[0]?.parts as Array<Record<string, unknown>>) || [])] }]
                 : `INSTRUCTIONS:\n${sysText}\n\n${String(contents)}`;
             }
-            if (/json mode is not enabled|response_mime_type|response_schema/i.test(msg)) {
+            if (/json mode|response_mime_type|response_schema|400|INVALID_ARGUMENT/i.test(msg)) {
               delete strippedConfig.responseMimeType;
               delete strippedConfig.responseSchema;
               if (typeof foldedContents === 'string') {
                 foldedContents = `${foldedContents}\n\nRespond ONLY with valid JSON (no markdown fences or commentary).`;
               }
-            }
-            if (/thinking/i.test(msg)) {
-              delete strippedConfig.thinkingConfig;
             }
             const timeoutMs = timeoutOverrideMs ?? config.geminiTimeoutMs;
             const retryResp = await Promise.race([
@@ -644,7 +646,7 @@ async function generateContentWithModelFallback(
         }
 
         const canFallback =
-          /404|not found|unsupported|does not exist|invalid model|429|RESOURCE_EXHAUSTED|503|504|DEADLINE_EXCEEDED|timed out|quota|developer instruction|json mode is not enabled|thinking/i.test(
+          /400|INVALID_ARGUMENT|404|not found|unsupported|does not exist|invalid model|429|RESOURCE_EXHAUSTED|503|504|DEADLINE_EXCEEDED|timed out|quota|developer instruction|json mode is not enabled|thinking/i.test(
             msg
           );
         if (!canFallback) {
@@ -739,7 +741,6 @@ Return JSON {"rankings":[{"chunkId":"...","relevanceScore":0.9}]}.`;
     {
       temperature: 0,
       maxOutputTokens: 320,
-      thinkingConfig: { thinkingBudget: 0 },
       responseMimeType: 'application/json',
       responseSchema: {
         type: Type.OBJECT,
@@ -975,12 +976,13 @@ export async function runHybridRAGQuery(params: {
     };
   }
 
-  // Run Stage 2 (Query Embedding), Stage 3 (BM25), and Vector Store Selection in PARALLEL for minimum latency!
+  // Run Stage 2 (Query Embedding — skipped instantly if docs have 0 vectors!), Stage 3 (BM25), and Vector Store Selection in PARALLEL!
+  const anyDocsHaveVectors = targetDocs.some((d) => d.textIndexed || d.embeddedChunkCount > 0);
   let queryVector: number[] | null = null;
   let bm25Candidates: BM25Candidate[] = [];
   const parallelPrepStart = Date.now();
 
-  const embedTask = !config.geminiApiKey
+  const embedTask = !config.geminiApiKey || !anyDocsHaveVectors
     ? Promise.resolve().then(() => {
         diagnostics.stages.queryEmbedding = {
           status: 'skipped',
@@ -988,7 +990,9 @@ export async function runHybridRAGQuery(params: {
           model: config.geminiEmbeddingModel,
           dimensions: config.geminiEmbeddingDim,
           embeddingMode: 'gemini-text-over-grounded-visual-descriptions',
-          error: 'GEMINI_API_KEY is not configured — query embedding skipped (running BM25 lexical search).',
+          error: !config.geminiApiKey
+            ? 'GEMINI_API_KEY is not configured — query embedding skipped (running BM25 lexical search).'
+            : 'Skipped query embedding because selected document(s) have no vector records yet (BM25 ready).',
           details: {},
         };
       })
@@ -1059,7 +1063,6 @@ export async function runHybridRAGQuery(params: {
   // Stage 4: Vector Retrieval (Pinecone or Qdrant via unified router)
   let vectorCandidates: VectorCandidate[] = [];
   const vecStart = Date.now();
-  const anyDocsHaveVectors = targetDocs.some((d) => d.textIndexed || d.embeddedChunkCount > 0);
   const storeHasVectors = vectorSelection.status.connected && vectorSelection.status.pointsCount > 0;
   const targetLabel =
     vectorSelection.provider === 'pinecone'
@@ -1917,16 +1920,26 @@ STRICT GROUNDING RULES:
         .filter((s) => s.length >= 20 && (s.match(/[A-Za-z]{2,}/g) || []).length >= 3);
 
       for (const s of rawSentences) {
-        const eqMatch = s.match(/([A-Za-z∆∂∇α-ωΑ-Ω0-9_(),\s/^*+-]{1,75}=(?:[^.]|\.\d){2,90}(?:\(\d+\.\d+\))?)/);
+        const eqMatch = s.match(/([A-Za-z∆∂∇α-ωΑ-Ω0-9_(),/^*+−-]{1,36}\s*=\s*(?:[^.;!?]|\.\d){1,70})/);
         const eqNumMatch = s.match(/\bEquation\s+\(?(\d+\.\d+)\)?|\((\d+\.\d+)\)/i);
         const eqNum = eqNumMatch?.[1] || eqNumMatch?.[2];
         if (eqMatch && equations.length < 4) {
-          const formulaRaw = (eqMatch[1] || '')
-            .replace(/^.*?\b(?:obtain|get|that|is|becomes|gives|writes)\s+/i, '')
-            .replace(/^\s*(?:where|then|and|or|hence|thus|from|equation\s*\(?\d+\.\d+\)?[:,]?\s*)/i, '')
+          let formulaRaw = (eqMatch[1] || '')
+            .replace(/^(?:as|that|is|becomes|gives|writes|gives us|where|since|then|and|or)\s+/i, '')
+            .replace(/\s+(?:where|which|that|when|with|and|or|for)\b.*$/i, '')
+            .replace(/\(\d+\.\d+\)\s*$/, '')
             .trim();
+          const lhs = formulaRaw.split('=')[0]?.trim() || '';
+          const lhsWords = lhs.split(/\s+/).filter((w) => /^[a-z]{3,}$/i.test(w));
           const eqKey = eqNum || formulaRaw.slice(0, 32);
-          if (formulaRaw.length >= 5 && formulaRaw.length <= 160 && !seenEquations.has(eqKey)) {
+          if (
+            formulaRaw.length >= 4 &&
+            formulaRaw.length <= 120 &&
+            lhs.length >= 1 &&
+            lhs.length <= 28 &&
+            lhsWords.length <= 1 &&
+            !seenEquations.has(eqKey)
+          ) {
             seenEquations.add(eqKey);
             const remainder = s.replace(formulaRaw, '').replace(/\s+/g, ' ').trim();
             equations.push({
@@ -2124,7 +2137,6 @@ STRICT GROUNDING RULES:
         systemInstruction,
         temperature: 0.1,
         maxOutputTokens: 2048,
-        thinkingConfig: { thinkingBudget: 0 },
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,

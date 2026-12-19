@@ -564,7 +564,13 @@ export async function generateQueryEmbedding(query: string): Promise<{
     throw new Error('Cannot embed an empty query.');
   }
 
-  const vectors = await embedBatchWithRetry([cleaned], 'RETRIEVAL_QUERY');
+  // Interactive queries must fail fast (<4.5s) on Free Tier 429 cooldowns so BM25 + synthesis run immediately
+  const vectors = await Promise.race([
+    embedBatchWithRetry([cleaned], 'RETRIEVAL_QUERY', undefined, 0, true),
+    new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('Query embedding timed out after 4500ms; using BM25 fallback.')), 4500)
+    ),
+  ]);
   return {
     vector: vectors[0],
     model: config.geminiEmbeddingModel,

@@ -321,10 +321,10 @@ function computeCalibratedConfidence(params: {
   const hasMissingKeySubject =
     rareAnchorTerms.length > 0 && rareMissedCount / rareAnchorTerms.length >= 0.45;
 
-  // If no dense vectors & no reranker ran, lexical BM25 base can reach ~0.68-0.78 when body term coverage is strong
+  // If reranker used fast deterministic scoring or only BM25 ran, award strength when body coverage is strong
   const bm25RankStrength =
-    !params.usedVectorSearch && !params.usedReranker && termCoverageRatio >= 0.5 && !hasMissingKeySubject
-      ? Math.min(0.28, (params.selectedCandidates[0]?.bm25Score ?? 0) > 1.0 ? 0.26 : 0.16)
+    !params.usedReranker && termCoverageRatio >= 0.5 && !hasMissingKeySubject
+      ? Math.min(0.28, (params.selectedCandidates[0]?.bm25Score ?? 0) > 1.0 ? 0.26 : 0.18)
       : 0;
 
   let raw = lexicalMatch + vectorScore + rerankQuality + evidenceCoverage + bm25RankStrength - fallbackPenalty;
@@ -563,7 +563,7 @@ async function generateContentWithModelFallback(
   ];
   const candidates = Array.from(new Set(rawList.filter(Boolean)));
   const nonDeprecated = candidates.filter((m) => !/^gemini-2\.0-flash(?:-exp)?$/i.test(m));
-  let orderedCandidates = nonDeprecated.length > 0 ? nonDeprecated : candidates;
+  let orderedCandidates = (nonDeprecated.length > 0 ? nonDeprecated : candidates).slice(0, 3);
 
   let lastErr: unknown;
   let errorsByModel: string[] = [];
@@ -593,12 +593,13 @@ async function generateContentWithModelFallback(
         const msg = err instanceof Error ? err.message : String(err);
         errorsByModel.push(`${model}: ${msg.slice(0, 180)}`);
 
-        // Some models reject `systemInstruction` or `responseMimeType: application/json`;
+        // Some models reject `systemInstruction`, `responseMimeType`, or `thinkingConfig`;
         // retry immediately on the same model without those unsupported parameters.
         if (
           (/developer instruction is not enabled/i.test(msg) && generationConfig?.systemInstruction) ||
           (/json mode is not enabled|response_mime_type|response_schema/i.test(msg) &&
-            (generationConfig?.responseMimeType || generationConfig?.responseSchema))
+            (generationConfig?.responseMimeType || generationConfig?.responseSchema)) ||
+          (/thinking/i.test(msg) && generationConfig?.thinkingConfig)
         ) {
           try {
             const strippedConfig = { ...generationConfig };
@@ -617,11 +618,23 @@ async function generateContentWithModelFallback(
                 foldedContents = `${foldedContents}\n\nRespond ONLY with valid JSON (no markdown fences or commentary).`;
               }
             }
-            const retryResp = await ai.models.generateContent({
-              model,
-              contents: foldedContents as never,
-              config: strippedConfig,
-            });
+            if (/thinking/i.test(msg)) {
+              delete strippedConfig.thinkingConfig;
+            }
+            const timeoutMs = timeoutOverrideMs ?? config.geminiTimeoutMs;
+            const retryResp = await Promise.race([
+              ai.models.generateContent({
+                model,
+                contents: foldedContents as never,
+                config: strippedConfig,
+              }),
+              new Promise<never>((_, reject) =>
+                setTimeout(
+                  () => reject(new Error(`Gemini adapted call timed out after ${timeoutMs}ms`)),
+                  timeoutMs
+                )
+              ),
+            ]);
             cachedWorkingGenModel = model;
             return { text: retryResp.text || '', modelUsed: model };
           } catch (innerErr) {
@@ -631,7 +644,7 @@ async function generateContentWithModelFallback(
         }
 
         const canFallback =
-          /404|not found|unsupported|does not exist|invalid model|429|RESOURCE_EXHAUSTED|503|504|DEADLINE_EXCEEDED|timed out|quota|developer instruction|json mode is not enabled/i.test(
+          /404|not found|unsupported|does not exist|invalid model|429|RESOURCE_EXHAUSTED|503|504|DEADLINE_EXCEEDED|timed out|quota|developer instruction|json mode is not enabled|thinking/i.test(
             msg
           );
         if (!canFallback) {
@@ -694,7 +707,7 @@ async function rerankCandidatesWithGemini(
   reranked: FusedCandidate[];
   modelUsed: string;
 }> {
-  const pool = candidates.slice(0, Math.min(10, Math.max(topN * 2, 6)));
+  const pool = candidates.slice(0, Math.min(7, Math.max(topN + 2, 5)));
   if (pool.length <= 1) {
     return { reranked: pool, modelUsed: config.geminiRerankModel };
   }
@@ -702,51 +715,52 @@ async function rerankCandidatesWithGemini(
   const passagePayload = pool
     .map(
       (c, i) =>
-        `[CANDIDATE ${i}] chunkId="${c.chunk.id}" doc="${c.chunk.docName}" page=${c.chunk.pageNumber} type="${c.chunk.contentType}"${
-          c.chunk.figureNumber ? ` figure="${c.chunk.figureNumber}"` : ''
-        }\n${c.chunk.text.slice(0, 700)}`
+        `[${i}] id="${c.chunk.id}" pg=${c.chunk.pageNumber}${
+          c.chunk.figureNumber ? ` fig="${c.chunk.figureNumber}"` : ''
+        }\n${c.chunk.text.slice(0, 320).replace(/\s+/g, ' ')}`
     )
-    .join('\n\n---\n\n');
+    .join('\n\n');
 
-  const prompt = `You are a precision technical reranker for a multimodal engineering document intelligence system.
-Score each candidate passage (text, diagram description, table, graph, or OCR text) from 0.00 to 1.00 based on how directly it answers or provides deep explanatory evidence for the user's query. Penalize Table of Contents listings or bare cross-references vs actual detailed explanations.
+  const prompt = `Score each passage 0.00-1.00 for relevance to: "${query}"
+Penalize TOC/index listings; favor direct explanations, figures, and equations.
 
-USER QUERY:
-${query}
-
-CANDIDATE PASSAGES:
 ${passagePayload}
 
-Return a JSON object containing scores for ALL ${pool.length} candidates.`;
+Return JSON {"rankings":[{"chunkId":"...","relevanceScore":0.9}]}.`;
 
-  // Prefer lightweight fallback model first for fast scoring if rerankModel matches main generation model
   const preferredRerankModel =
     config.geminiRerankModel === config.geminiModel && config.geminiFallbackModels[0]
       ? config.geminiFallbackModels[0]
       : config.geminiRerankModel;
 
-  const { text, modelUsed } = await generateContentWithModelFallback(preferredRerankModel, prompt, {
-    temperature: 0,
-    responseMimeType: 'application/json',
-    responseSchema: {
-      type: Type.OBJECT,
-      properties: {
-        rankings: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              chunkId: { type: Type.STRING },
-              relevanceScore: { type: Type.NUMBER },
-              rationale: { type: Type.STRING },
+  const { text, modelUsed } = await generateContentWithModelFallback(
+    preferredRerankModel,
+    prompt,
+    {
+      temperature: 0,
+      maxOutputTokens: 320,
+      thinkingConfig: { thinkingBudget: 0 },
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          rankings: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                chunkId: { type: Type.STRING },
+                relevanceScore: { type: Type.NUMBER },
+              },
+              required: ['chunkId', 'relevanceScore'],
             },
-            required: ['chunkId', 'relevanceScore', 'rationale'],
           },
         },
+        required: ['rankings'],
       },
-      required: ['rankings'],
     },
-  }, 16_000);
+    7_000
+  );
 
   const parsed = parseGeminiJsonSafely<{
     rankings?: Array<{ chunkId: string; relevanceScore: number; rationale: string }>;
@@ -961,85 +975,90 @@ export async function runHybridRAGQuery(params: {
     };
   }
 
-  // Stage 2: Query Embedding
+  // Run Stage 2 (Query Embedding), Stage 3 (BM25), and Vector Store Selection in PARALLEL for minimum latency!
   let queryVector: number[] | null = null;
-  const embedStart = Date.now();
-  if (!config.geminiApiKey) {
-    diagnostics.stages.queryEmbedding = {
-      status: 'skipped',
-      latencyMs: 0,
-      model: config.geminiEmbeddingModel,
-      dimensions: config.geminiEmbeddingDim,
-      embeddingMode: 'gemini-text-over-grounded-visual-descriptions',
-      error: 'GEMINI_API_KEY is not configured — query embedding skipped (running BM25 lexical search).',
-      details: {},
-    };
-  } else {
+  let bm25Candidates: BM25Candidate[] = [];
+  const parallelPrepStart = Date.now();
+
+  const embedTask = !config.geminiApiKey
+    ? Promise.resolve().then(() => {
+        diagnostics.stages.queryEmbedding = {
+          status: 'skipped',
+          latencyMs: 0,
+          model: config.geminiEmbeddingModel,
+          dimensions: config.geminiEmbeddingDim,
+          embeddingMode: 'gemini-text-over-grounded-visual-descriptions',
+          error: 'GEMINI_API_KEY is not configured — query embedding skipped (running BM25 lexical search).',
+          details: {},
+        };
+      })
+    : generateQueryEmbedding(qu.expandedQuery)
+        .then((emb) => {
+          queryVector = emb.vector;
+          diagnostics.stages.queryEmbedding = {
+            status: 'success',
+            latencyMs: Date.now() - parallelPrepStart,
+            model: emb.model,
+            dimensions: emb.dimensions,
+            embeddingMode: 'gemini-text-over-grounded-visual-descriptions',
+            details: { taskType: 'RETRIEVAL_QUERY' },
+          };
+        })
+        .catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          diagnostics.stages.queryEmbedding = {
+            status: 'failed',
+            latencyMs: Date.now() - parallelPrepStart,
+            model: config.geminiEmbeddingModel,
+            dimensions: config.geminiEmbeddingDim,
+            embeddingMode: 'gemini-text-over-grounded-visual-descriptions',
+            error: msg,
+            details: {},
+          };
+        });
+
+  const bm25Task = Promise.resolve().then(() => {
+    const bm25Start = Date.now();
     try {
-      const emb = await generateQueryEmbedding(qu.expandedQuery);
-      queryVector = emb.vector;
-      diagnostics.stages.queryEmbedding = {
+      const bm25Res = bm25Index.search(qu.expandedQuery, {
+        docIds: activeDocIds,
+        topK: Math.min(50, Math.max(cfg.bm25TopK * 2, 30)),
+        k1: cfg.bm25K1,
+        b: cfg.bm25B,
+      });
+      bm25Candidates = bm25Res.candidates;
+      diagnostics.stages.bm25Retrieval = {
         status: 'success',
-        latencyMs: Date.now() - embedStart,
-        model: emb.model,
-        dimensions: emb.dimensions,
-        embeddingMode: 'gemini-text-over-grounded-visual-descriptions',
-        details: { taskType: 'RETRIEVAL_QUERY' },
+        latencyMs: Date.now() - bm25Start,
+        candidateCount: bm25Candidates.length,
+        corpusChunksSearched: bm25Res.corpusChunksSearched,
+        topScore: bm25Candidates[0]?.score ?? 0,
+        details: {
+          k1: cfg.bm25K1,
+          b: cfg.bm25B,
+          queryTokens: bm25Res.queryTokens,
+        },
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      diagnostics.stages.queryEmbedding = {
+      diagnostics.stages.bm25Retrieval = {
         status: 'failed',
-        latencyMs: Date.now() - embedStart,
-        model: config.geminiEmbeddingModel,
-        dimensions: config.geminiEmbeddingDim,
-        embeddingMode: 'gemini-text-over-grounded-visual-descriptions',
+        latencyMs: Date.now() - bm25Start,
+        candidateCount: 0,
+        corpusChunksSearched: 0,
+        topScore: 0,
         error: msg,
         details: {},
       };
     }
-  }
+  });
 
-  // Stage 3: BM25 Retrieval (using expanded query terms + higher pool for clean front-matter filtering)
-  let bm25Candidates: BM25Candidate[] = [];
-  const bm25Start = Date.now();
-  try {
-    const bm25Res = bm25Index.search(qu.expandedQuery, {
-      docIds: activeDocIds,
-      topK: Math.min(50, Math.max(cfg.bm25TopK * 2, 30)),
-      k1: cfg.bm25K1,
-      b: cfg.bm25B,
-    });
-    bm25Candidates = bm25Res.candidates;
-    diagnostics.stages.bm25Retrieval = {
-      status: 'success',
-      latencyMs: Date.now() - bm25Start,
-      candidateCount: bm25Candidates.length,
-      corpusChunksSearched: bm25Res.corpusChunksSearched,
-      topScore: bm25Candidates[0]?.score ?? 0,
-      details: {
-        k1: cfg.bm25K1,
-        b: cfg.bm25B,
-        queryTokens: bm25Res.queryTokens,
-      },
-    };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    diagnostics.stages.bm25Retrieval = {
-      status: 'failed',
-      latencyMs: Date.now() - bm25Start,
-      candidateCount: 0,
-      corpusChunksSearched: 0,
-      topScore: 0,
-      error: msg,
-      details: {},
-    };
-  }
+  const vectorSelectTask = selectActiveVectorStore();
+  const [, , vectorSelection] = await Promise.all([embedTask, bm25Task, vectorSelectTask]);
 
   // Stage 4: Vector Retrieval (Pinecone or Qdrant via unified router)
   let vectorCandidates: VectorCandidate[] = [];
   const vecStart = Date.now();
-  const vectorSelection = await selectActiveVectorStore();
   const anyDocsHaveVectors = targetDocs.some((d) => d.textIndexed || d.embeddedChunkCount > 0);
   const storeHasVectors = vectorSelection.status.connected && vectorSelection.status.pointsCount > 0;
   const targetLabel =
@@ -1172,7 +1191,11 @@ export async function runHybridRAGQuery(params: {
       if (refPagesSet.has(c.pageNumber)) return true;
       if (c.figureNumber) {
         const fn = c.figureNumber.toLowerCase();
-        return refFigsLower.some((rf) => fn.includes(rf));
+        if (refFigsLower.some((rf) => fn.includes(rf))) return true;
+      }
+      if (refFigsLower.length > 0 && c.text.length < 4500) {
+        const lowText = c.text.toLowerCase();
+        if (refFigsLower.some((rf) => lowText.includes(rf))) return true;
       }
       return false;
     });
@@ -1180,7 +1203,7 @@ export async function runHybridRAGQuery(params: {
       if (!bm25Candidates.some((b) => b.chunk.id === chunk.id)) {
         directVisualChunks.push({
           chunk,
-          score: 1.0 / (i + 1),
+          score: 2.0 / (i + 1),
           rank: bm25Candidates.length + i + 1,
           matchedTerms: [],
         });
@@ -1219,6 +1242,22 @@ export async function runHybridRAGQuery(params: {
     );
     const probeTerms = primaryTerms.length > 0 ? primaryTerms : originalTopicSignals.topicTerms;
 
+    const sectionRefMatchers = originalTopicSignals.sectionRefs.map((sec) => ({
+      sec,
+      regex: new RegExp(`(?:^|\\s)${sec.replace(/\./g, '\\.')}\\s+[A-Za-z]`),
+    }));
+    const topicPhraseRegex =
+      originalTopicSignals.topicPhrase.length >= 5
+        ? new RegExp(
+            `(?:^|\\n)\\s*(?:\\d+(?:\\.\\d+)*\\s+)?${originalTopicSignals.topicPhrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`,
+            'i'
+          )
+        : null;
+    const queryWantsModes =
+      (params.prompt.toLowerCase().includes('conduction') &&
+        params.prompt.toLowerCase().includes('convection')) ||
+      /\bmodes?\s+of\s+heat\s+transfer\b/i.test(params.prompt);
+
     for (const c of activeChunks) {
       const { role, excluded } = classifyCandidateRole(c, roleOptions);
       if (excluded || role !== 'body') continue;
@@ -1229,9 +1268,8 @@ export async function runHybridRAGQuery(params: {
       let strength = 0;
       let hasSectionMatch = false;
 
-      for (const sec of originalTopicSignals.sectionRefs) {
-        const secEsc = sec.replace(/\./g, '\\.');
-        if (new RegExp(`(?:^|\\s)${secEsc}\\s+[A-Za-z]`).test(c.text) || secLower.includes(sec)) {
+      for (const sm of sectionRefMatchers) {
+        if (sm.regex.test(c.text) || secLower.includes(sm.sec)) {
           strength += 8;
           hasSectionMatch = true;
         }
@@ -1242,8 +1280,7 @@ export async function runHybridRAGQuery(params: {
           strength += 10;
           hasSectionMatch = true;
         }
-        const phraseEsc = originalTopicSignals.topicPhrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        if (new RegExp(`(?:^|\\n)\\s*(?:\\d+(?:\\.\\d+)*\\s+)?${phraseEsc}\\b`, 'i').test(c.text)) {
+        if (topicPhraseRegex && topicPhraseRegex.test(c.text)) {
           strength += 8;
           hasSectionMatch = true;
         } else if (lower.includes(originalTopicSignals.topicPhrase)) {
@@ -1251,10 +1288,6 @@ export async function runHybridRAGQuery(params: {
         }
       }
 
-      const queryWantsModes =
-        (params.prompt.toLowerCase().includes('conduction') &&
-          params.prompt.toLowerCase().includes('convection')) ||
-        /\bmodes?\s+of\s+heat\s+transfer\b/i.test(params.prompt);
       if (
         queryWantsModes &&
         lower.includes('conduction') &&
@@ -1442,9 +1475,19 @@ export async function runHybridRAGQuery(params: {
     }
   }
 
-  // Stage 7: Dedicated Reranking
+  // Stage 7: Sub-5ms Fast Hybrid Rerank (uses LLM reranker ONLY when ambiguity is high; never stalls 15-48s on clear hits!)
   let selectedCandidates: FusedCandidate[] = [];
   const rerankStart = Date.now();
+  const topCandidateText = `${rrfOutcome.fused[0]?.chunk.sectionTitle || ''} ${rrfOutcome.fused[0]?.chunk.text || ''}`.toLowerCase();
+  const topMatchedTerms = originalTopicSignals.topicTerms.filter((t) => topCandidateText.includes(t)).length;
+  const topTermRatio = originalTopicSignals.topicTerms.length > 0 ? topMatchedTerms / originalTopicSignals.topicTerms.length : 1;
+  const hasHighSignalFastHit =
+    rrfOutcome.fused.length <= cfg.rerankTopN ||
+    qu.referencedFigures.length > 0 ||
+    qu.referencedPages.length > 0 ||
+    originalTopicSignals.sectionRefs.length > 0 ||
+    (topTermRatio >= 0.65 && (rrfOutcome.fused[0]?.bm25Score > 0 || rrfOutcome.fused[0]?.vectorScore > 0));
+
   if (!cfg.enableReranker || !config.geminiApiKey) {
     selectedCandidates = rrfOutcome.fused.slice(0, cfg.rerankTopN);
     diagnostics.stages.reranking = {
@@ -1462,6 +1505,35 @@ export async function runHybridRAGQuery(params: {
           : 'GEMINI_API_KEY not configured on server',
       },
     };
+  } else if (hasHighSignalFastHit) {
+    const scoredFast = rrfOutcome.fused.slice(0, cfg.rerankTopN).map((c, idx) => {
+      const low = `${c.chunk.sectionTitle || ''} ${c.chunk.text}`.toLowerCase();
+      const termCov =
+        originalTopicSignals.topicTerms.length > 0
+          ? originalTopicSignals.topicTerms.filter((t) => low.includes(t)).length /
+            originalTopicSignals.topicTerms.length
+          : 0.7;
+      const fastScore = Number(
+        Math.min(0.96, Math.max(0.45, 0.55 + termCov * 0.32 - idx * 0.03 + (c.vectorScore > 0 ? 0.05 : 0))).toFixed(4)
+      );
+      return {
+        ...c,
+        rerankScore: fastScore,
+        rerankRationale: 'Fast hybrid lexical + RRF consensus match',
+      };
+    });
+    selectedCandidates = scoredFast;
+    diagnostics.stages.reranking = {
+      status: 'success',
+      latencyMs: Date.now() - rerankStart,
+      method: 'hybrid-rrf-lexical-fast',
+      inputCandidates: rrfOutcome.fused.length,
+      outputCandidates: selectedCandidates.length,
+      details: {
+        topRerankScore: selectedCandidates[0]?.rerankScore ?? 0,
+        fastPath: true,
+      },
+    };
   } else {
     try {
       const rerankRes = await rerankCandidatesWithGemini(
@@ -1475,7 +1547,7 @@ export async function runHybridRAGQuery(params: {
         latencyMs: Date.now() - rerankStart,
         method: 'gemini-semantic-reranker',
         model: rerankRes.modelUsed,
-        inputCandidates: Math.min(20, rrfOutcome.fused.length),
+        inputCandidates: Math.min(7, rrfOutcome.fused.length),
         outputCandidates: selectedCandidates.length,
         details: {
           topRerankScore: selectedCandidates[0]?.rerankScore ?? 0,
@@ -1489,7 +1561,7 @@ export async function runHybridRAGQuery(params: {
         latencyMs: Date.now() - rerankStart,
         method: 'gemini-semantic-reranker',
         model: config.geminiRerankModel,
-        inputCandidates: Math.min(20, rrfOutcome.fused.length),
+        inputCandidates: Math.min(7, rrfOutcome.fused.length),
         outputCandidates: selectedCandidates.length,
         error: `Reranker failed (${msg}); fell back to top RRF candidates.`,
         details: {},
@@ -1537,7 +1609,7 @@ export async function runHybridRAGQuery(params: {
   const seenImageKeys = new Set<string>();
 
   for (const c of selectedCandidates) {
-    if (attachedImages.length >= 4) break;
+    if (attachedImages.length >= 2) break;
     if (c.chunk.imageId) {
       const asset = storage.getVisualAssetById(c.chunk.imageId);
       if (asset && !seenImageKeys.has(asset.id)) {
@@ -1675,13 +1747,18 @@ export async function runHybridRAGQuery(params: {
     };
   }
 
-  // Stage 8: Multimodal Answer Generation
+  // Stage 8: Compact Grounded Multimodal Answer Generation
   const corpusContext = selectedCandidates
     .map((c, idx) => {
-      const expanded = idx < 3 ? getExpandedSectionText(c.chunk, 2) : { text: c.chunk.text, pageEnd: c.chunk.pageEnd };
+      const rawExpanded = idx < 2 ? getExpandedSectionText(c.chunk, 1) : { text: c.chunk.text, pageEnd: c.chunk.pageEnd };
+      const maxChars = idx < 2 ? 2200 : 1100;
+      const bodyText =
+        rawExpanded.text.length > maxChars
+          ? `${rawExpanded.text.slice(0, maxChars).trim()}...`
+          : rawExpanded.text;
       const pageLabel =
-        expanded.pageEnd > c.chunk.pageNumber
-          ? `Pages ${c.chunk.pageNumber}-${expanded.pageEnd}`
+        rawExpanded.pageEnd > c.chunk.pageNumber
+          ? `Pages ${c.chunk.pageNumber}-${rawExpanded.pageEnd}`
           : `Page ${c.chunk.pageNumber}`;
       return `=== EVIDENCE [${idx + 1}] ===
 DOC_ID: ${c.chunk.docId}
@@ -1693,7 +1770,7 @@ ${c.chunk.figureNumber ? `FIGURE_OR_TABLE: ${c.chunk.figureNumber}\n` : ''}${
         c.chunk.imageId ? `IMAGE_ID: ${c.chunk.imageId}\n` : ''
       }CHUNK_ID: ${c.chunk.id}
 CONTENT:
-${expanded.text}`;
+${bodyText}`;
     })
     .join('\n\n');
 
@@ -2046,6 +2123,8 @@ STRICT GROUNDING RULES:
       {
         systemInstruction,
         temperature: 0.1,
+        maxOutputTokens: 2048,
+        thinkingConfig: { thinkingBudget: 0 },
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,

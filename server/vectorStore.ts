@@ -40,12 +40,27 @@ export interface VectorStoreAdapter {
 }
 
 export async function getVectorBackendStatuses(forceProbe = false): Promise<UnifiedVectorStatus> {
-  const [pinecone, qdrant] = await Promise.all([
-    pineconeStore.getStatus(forceProbe),
-    qdrantStore.getStatus(forceProbe),
-  ]);
-
   const pref = config.vectorDbProvider;
+  // On hot RAG queries (!forceProbe), avoid waiting on offline localhost Qdrant when Pinecone is configured & active
+  let pinecone: PineconeStatus;
+  let qdrant: QdrantStatus;
+  if (pref === 'auto' && !forceProbe && config.pineconeApiKey) {
+    pinecone = await pineconeStore.getStatus(false);
+    qdrant = pinecone.connected
+      ? {
+          connected: false,
+          url: config.qdrantUrl,
+          collection: config.qdrantCollection,
+          collectionExists: false,
+          pointsCount: 0,
+        }
+      : await qdrantStore.getStatus(false);
+  } else {
+    [pinecone, qdrant] = await Promise.all([
+      pineconeStore.getStatus(forceProbe),
+      qdrantStore.getStatus(forceProbe),
+    ]);
+  }
   let activeProvider: ActiveVectorProvider = 'none';
 
   if (pref === 'pinecone') {

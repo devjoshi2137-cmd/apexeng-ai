@@ -1397,7 +1397,7 @@ export default function App() {
                           Executing Multimodal Hybrid RAG...
                         </span>
                         <span className="text-[10px] text-slate-400">
-                          Query Intent → BM25 + Qdrant + Visuals/OCR → RRF → Reranker → Vision Synthesis
+                          Query Intent → BM25 + Pinecone + RRF → Fast Rerank → Grounded Synthesis
                         </span>
                       </div>
                     </div>

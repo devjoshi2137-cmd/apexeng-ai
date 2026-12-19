@@ -90,8 +90,8 @@ function buildConfigSnapshot() {
     pineconeIndexName: (process.env.PINECONE_INDEX_NAME || 'apexeng-gemini').trim().replace(/^["']|["']$/g, '').trim(),
     pineconeHost: (process.env.PINECONE_HOST || '').trim().replace(/^["']|["']$/g, '').replace(/\/+$/, '').trim(),
     pineconeNamespace: (process.env.PINECONE_NAMESPACE || '').trim().replace(/^["']|["']$/g, '').trim(),
-    pineconeTimeoutMs: parseIntEnv('PINECONE_TIMEOUT_MS', 15000),
-    geminiTimeoutMs: parseIntEnv('GEMINI_TIMEOUT_MS', 45000),
+    pineconeTimeoutMs: parseIntEnv('PINECONE_TIMEOUT_MS', 10000),
+    geminiTimeoutMs: parseIntEnv('GEMINI_TIMEOUT_MS', 20000),
 
     // Qdrant Vector Database Configuration (Preserved; never deleted)
     qdrantUrl: (process.env.QDRANT_URL || 'http://localhost:6333').trim(),

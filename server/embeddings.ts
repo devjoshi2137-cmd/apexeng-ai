@@ -279,8 +279,9 @@ export interface EmbeddingResult {
 }
 
 export function isRateLimitError(err: unknown): boolean {
+  if (isDailyQuotaError(err)) return true;
   const msg = err instanceof Error ? err.message : String(err);
-  return /429|RESOURCE_EXHAUSTED|rate[_\s-]?limit|quota/i.test(msg);
+  return /429|RESOURCE_EXHAUSTED|rate[_\s-]?limit|quota|embedding limit/i.test(msg);
 }
 
 function isRetryableError(err: unknown): boolean {
@@ -341,9 +342,16 @@ export function isDailyQuotaError(err: unknown): boolean {
 
 function summarizeEmbeddingError(model: string, err: unknown): string {
   const msg = err instanceof Error ? err.message : String(err);
-  if (/429|RESOURCE_EXHAUSTED|quota/i.test(msg)) {
+  if (/429|RESOURCE_EXHAUSTED|quota|embedding limit/i.test(msg)) {
     if (isDailyQuotaError(err)) {
-      return `Gemini Free Tier daily embedding limit (1,000 requests/day) reached for ${model}. Full BM25 search remains active; retry after daily reset.`;
+      const mRetry = msg.match(/retry in\s+([0-9hms.]+)/i);
+      const mDelay = msg.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i);
+      const resetNote = mRetry
+        ? `resets in ~${mRetry[1]}`
+        : mDelay
+          ? `resets in ~${Math.max(1, Math.round(parseFloat(mDelay[1]) / 60))} min`
+          : 'resets after daily window';
+      return `Gemini Free Tier daily embedding quota (1,000/day) reached for ${model} (${resetNote}). Full BM25 search remains active; click Resume after reset.`;
     }
     const delay = parseRetryDelayMs(err);
     const delaySec = delay ? Math.round(delay / 1000) : 20;

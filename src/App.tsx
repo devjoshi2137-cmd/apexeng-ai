@@ -777,7 +777,10 @@ export default function App() {
                               doc.embeddedChunkCount < doc.textChunkCount
                               ? `Search Ready (${doc.embeddedChunkCount}/${doc.textChunkCount} vecs)`
                               : `Text Indexed (${doc.progress}%)`
-                            : doc.stageErrors?.embeddingsGenerated
+                            : doc.stageErrors?.embeddingsGenerated &&
+                                !/rate limit|daily.*(?:limit|quota)|cooldown/i.test(
+                                  doc.stageErrors.embeddingsGenerated.message || ''
+                                )
                               ? 'Embeddings Failed'
                               : `BM25 Ready (${doc.chunkCount})`}
                         </span>

@@ -1,5 +1,62 @@
 @import "tailwindcss";
 
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-canvas: #060d1b;
+  --bg-header: rgba(7, 14, 29, 0.82);
+  --bg-sidebar: rgba(9, 18, 37, 0.72);
+  --bg-elevated: rgba(12, 24, 48, 0.74);
+  --bg-subcard: rgba(7, 15, 32, 0.82);
+  --bg-composer: rgba(7, 14, 29, 0.86);
+  --bg-input: rgba(10, 20, 41, 0.88);
+  --border-glass: rgba(148, 163, 184, 0.14);
+  --border-subtle: rgba(148, 163, 184, 0.09);
+  --border-accent: rgba(245, 158, 11, 0.34);
+  --grid-major: rgba(148, 163, 184, 0.048);
+  --grid-minor: rgba(245, 158, 11, 0.024);
+  --glow-amber: rgba(245, 158, 11, 0.11);
+  --glow-copper: rgba(234, 88, 12, 0.08);
+  --glow-navy: rgba(37, 99, 235, 0.09);
+  --text-primary: #f8fafc;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
+  --accent-amber: #fbbf24;
+  --accent-copper: #fb923c;
+  --equation-bg: rgba(6, 13, 28, 0.9);
+  --equation-text: #fef3c7;
+  --scroll-thumb: rgba(148, 163, 184, 0.24);
+  --scroll-thumb-hover: rgba(245, 158, 11, 0.55);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg-canvas: #f3f6fb;
+  --bg-header: rgba(255, 255, 255, 0.88);
+  --bg-sidebar: rgba(248, 250, 253, 0.88);
+  --bg-elevated: rgba(255, 255, 255, 0.88);
+  --bg-subcard: rgba(241, 245, 251, 0.92);
+  --bg-composer: rgba(255, 255, 255, 0.9);
+  --bg-input: #ffffff;
+  --border-glass: rgba(15, 23, 42, 0.1);
+  --border-subtle: rgba(15, 23, 42, 0.07);
+  --border-accent: rgba(217, 119, 6, 0.32);
+  --grid-major: rgba(15, 23, 42, 0.048);
+  --grid-minor: rgba(217, 119, 6, 0.028);
+  --glow-amber: rgba(245, 158, 11, 0.12);
+  --glow-copper: rgba(234, 88, 12, 0.07);
+  --glow-navy: rgba(30, 64, 175, 0.06);
+  --text-primary: #0b1529;
+  --text-secondary: #334155;
+  --text-muted: #64748b;
+  --accent-amber: #b45309;
+  --accent-copper: #c2410c;
+  --equation-bg: rgba(248, 250, 252, 0.96);
+  --equation-text: #0f172a;
+  --scroll-thumb: rgba(100, 116, 139, 0.28);
+  --scroll-thumb-hover: rgba(217, 119, 6, 0.55);
+}
+
 @layer base {
   html,
   body,
@@ -9,11 +66,12 @@
     margin: 0;
     padding: 0;
     overflow: hidden;
-    background-color: #030712;
-    color: #f1f5f9;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
     font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+    transition: background-color 220ms ease, color 180ms ease;
   }
 
   code,
@@ -23,16 +81,211 @@
   }
 }
 
-/* Subtle atmospheric engineering workspace background */
+/* Midnight Navy & Engineering Blueprint Grid + Atmospheric Amber/Copper Glow */
 .app-ambient-bg {
-  background-color: #030712;
+  background-color: var(--bg-canvas);
   background-image:
-    radial-gradient(ellipse 80% 50% at 15% -10%, rgba(14, 165, 233, 0.08), transparent 60%),
-    radial-gradient(ellipse 60% 45% at 88% 0%, rgba(59, 130, 246, 0.07), transparent 55%),
-    radial-gradient(ellipse 70% 50% at 50% 110%, rgba(6, 182, 212, 0.045), transparent 60%);
+    radial-gradient(ellipse 72% 48% at 12% -8%, var(--glow-amber), transparent 58%),
+    radial-gradient(ellipse 58% 44% at 88% 4%, var(--glow-copper), transparent 55%),
+    radial-gradient(ellipse 68% 48% at 52% 108%, var(--glow-navy), transparent 60%),
+    linear-gradient(to right, var(--grid-major) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid-major) 1px, transparent 1px),
+    linear-gradient(to right, var(--grid-minor) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid-minor) 1px, transparent 1px);
+  background-size:
+    100% 100%,
+    100% 100%,
+    100% 100%,
+    96px 96px,
+    96px 96px,
+    24px 24px,
+    24px 24px;
 }
 
-/* Refined dark engineering scrollbars */
+/* Semantic Glassmorphism Surfaces */
+.glass-header {
+  background-color: var(--bg-header);
+  border-bottom: 1px solid var(--border-glass);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  box-shadow: 0 6px 28px rgba(2, 6, 23, 0.22);
+}
+
+.glass-sidebar {
+  background-color: var(--bg-sidebar);
+  border-right: 1px solid var(--border-glass);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+.glass-card {
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-glass);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow:
+    0 18px 42px -18px rgba(2, 6, 23, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+.glass-subcard {
+  background-color: var(--bg-subcard);
+  border: 1px solid var(--border-subtle);
+  transition: border-color 180ms ease, background-color 180ms ease, transform 180ms ease;
+}
+
+.glass-subcard:hover {
+  border-color: var(--border-accent);
+}
+
+.glass-composer {
+  background-color: var(--bg-composer);
+  border-top: 1px solid var(--border-glass);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+}
+
+.glass-input {
+  background-color: var(--bg-input);
+  border: 1px solid var(--border-glass);
+  color: var(--text-primary);
+}
+
+.glass-input::placeholder {
+  color: var(--text-muted);
+}
+
+.equation-shell {
+  background-color: var(--bg-subcard);
+  border: 1px solid var(--border-accent);
+  box-shadow: inset 0 1px 0 rgba(245, 158, 11, 0.08);
+}
+
+.katex-equation-card {
+  background-color: var(--equation-bg) !important;
+  border-color: var(--border-accent) !important;
+  color: var(--equation-text) !important;
+}
+
+/* Brand Gradient Accent (Amber -> Copper) */
+.btn-amber-copper {
+  background-image: linear-gradient(135deg, #f59e0b 0%, #ea580c 100%);
+  color: #ffffff;
+  box-shadow: 0 8px 22px -6px rgba(245, 158, 11, 0.42);
+  transition: filter 160ms ease, transform 140ms ease, box-shadow 160ms ease;
+}
+
+.btn-amber-copper:hover:not(:disabled) {
+  filter: brightness(1.08);
+  box-shadow: 0 10px 26px -5px rgba(234, 88, 12, 0.5);
+}
+
+.btn-amber-copper:active:not(:disabled) {
+  transform: translateY(0.5px);
+}
+
+/* Light-Mode Contrast Safety & Palette Adaptation for Modals, Panels & PDF Controls */
+html[data-theme="light"] .glass-header {
+  box-shadow: 0 4px 20px rgba(15, 23, 42, 0.06);
+}
+
+html[data-theme="light"] .glass-card {
+  box-shadow:
+    0 14px 34px -14px rgba(15, 23, 42, 0.12),
+    inset 0 1px 0 rgba(255, 255, 255, 0.8);
+}
+
+html[data-theme="light"] .bg-slate-950,
+html[data-theme="light"] .bg-slate-950\/95,
+html[data-theme="light"] .bg-slate-950\/90,
+html[data-theme="light"] .bg-slate-950\/85,
+html[data-theme="light"] .bg-slate-950\/80,
+html[data-theme="light"] .bg-slate-950\/60,
+html[data-theme="light"] .bg-slate-900,
+html[data-theme="light"] .bg-slate-900\/95,
+html[data-theme="light"] .bg-slate-900\/90,
+html[data-theme="light"] .bg-slate-900\/80,
+html[data-theme="light"] .bg-slate-900\/75,
+html[data-theme="light"] .bg-slate-900\/70,
+html[data-theme="light"] .bg-slate-900\/60,
+html[data-theme="light"] .bg-slate-900\/55,
+html[data-theme="light"] .bg-slate-900\/40 {
+  background-color: rgba(255, 255, 255, 0.88) !important;
+}
+
+html[data-theme="light"] .bg-slate-800,
+html[data-theme="light"] .bg-slate-800\/80,
+html[data-theme="light"] .bg-slate-800\/70 {
+  background-color: #e2e8f0 !important;
+}
+
+html[data-theme="light"] .hover\:bg-slate-800:hover,
+html[data-theme="light"] .hover\:bg-slate-800\/80:hover,
+html[data-theme="light"] .hover\:bg-slate-700:hover {
+  background-color: #cbd5e1 !important;
+}
+
+html[data-theme="light"] .border-slate-800,
+html[data-theme="light"] .border-slate-800\/90,
+html[data-theme="light"] .border-slate-800\/80,
+html[data-theme="light"] .border-slate-800\/70,
+html[data-theme="light"] .border-slate-700,
+html[data-theme="light"] .border-slate-700\/80,
+html[data-theme="light"] .border-slate-700\/70,
+html[data-theme="light"] .border-white\/\[0\.09\],
+html[data-theme="light"] .border-white\/\[0\.08\],
+html[data-theme="light"] .border-white\/\[0\.07\],
+html[data-theme="light"] .border-white\/\[0\.06\] {
+  border-color: rgba(15, 23, 42, 0.12) !important;
+}
+
+html[data-theme="light"] .text-white:not(.btn-amber-copper):not(.keep-white-ink):not(.btn-amber-copper *):not(.keep-white-ink *) {
+  color: #0b1529 !important;
+}
+
+html[data-theme="light"] .text-slate-100,
+html[data-theme="light"] .text-slate-200 {
+  color: #1e293b !important;
+}
+
+html[data-theme="light"] .text-slate-300,
+html[data-theme="light"] .text-slate-300\/90 {
+  color: #334155 !important;
+}
+
+html[data-theme="light"] .text-slate-400,
+html[data-theme="light"] .text-slate-500 {
+  color: #64748b !important;
+}
+
+html[data-theme="light"] .text-amber-300,
+html[data-theme="light"] .text-amber-400 {
+  color: #b45309 !important;
+}
+
+html[data-theme="light"] .text-orange-300,
+html[data-theme="light"] .text-orange-400 {
+  color: #c2410c !important;
+}
+
+html[data-theme="light"] .text-cyan-100,
+html[data-theme="light"] .text-cyan-200,
+html[data-theme="light"] .text-cyan-300,
+html[data-theme="light"] .text-cyan-400 {
+  color: #0369a1 !important;
+}
+
+html[data-theme="light"] .text-blue-300,
+html[data-theme="light"] .text-blue-400 {
+  color: #1d4ed8 !important;
+}
+
+html[data-theme="light"] .text-emerald-300,
+html[data-theme="light"] .text-emerald-400 {
+  color: #047857 !important;
+}
+
+/* Refined engineering scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -43,12 +296,12 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.22);
+  background: var(--scroll-thumb);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(56, 189, 248, 0.5);
+  background: var(--scroll-thumb-hover);
 }
 
 /* Clean mathematical equation presentation */

@@ -332,7 +332,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
             <button
               type="button"
               onClick={onBackToAnswer}
-              className="px-2.5 py-1.5 bg-cyan-600/20 hover:bg-cyan-600/30 text-cyan-300 border border-cyan-500/30 rounded-lg text-[11px] font-medium flex items-center space-x-1 transition-colors"
+              className="px-2.5 py-1.5 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 rounded-lg text-[11px] font-medium flex items-center space-x-1 transition-colors"
               title="Scroll back to the cited AI answer"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
@@ -344,7 +344,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
             className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-[11px] font-medium flex items-center space-x-1.5 transition-colors border border-slate-700/70"
             title="Download original PDF"
           >
-            <Download className="w-3.5 h-3.5 text-cyan-400" />
+            <Download className="w-3.5 h-3.5 text-amber-400" />
             <span className="hidden sm:inline">PDF</span>
           </a>
           <a
@@ -398,7 +398,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
                 if (Number.isFinite(parsed)) goToPage(parsed);
                 else setPageInput(String(currentPage));
               }}
-              className="w-11 text-center bg-slate-950 border border-slate-700 rounded-md py-0.5 text-xs text-white focus:outline-none focus:border-cyan-500"
+              className="w-11 text-center bg-slate-950 border border-slate-700 rounded-md py-0.5 text-xs text-white focus:outline-none focus:border-amber-500"
             />
             <span className="text-slate-400">of {numPages}</span>
           </form>
@@ -419,7 +419,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
               onClick={() => setShowAssetsStrip((v) => !v)}
               className={`ml-1 px-2 py-1 rounded-lg text-[11px] flex items-center space-x-1 border transition-colors ${
                 showAssetsStrip
-                  ? 'bg-cyan-600/20 border-cyan-500/40 text-cyan-300'
+                  ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
                   : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
               }`}
               title="Toggle extracted diagrams & figures strip"
@@ -459,7 +459,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
             className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-300 flex items-center space-x-1 transition-colors"
             title="Fit to viewer width"
           >
-            <Maximize2 className="w-3 h-3 text-cyan-400" />
+            <Maximize2 className="w-3 h-3 text-amber-400" />
             <span>Fit</span>
           </button>
           <button
@@ -480,7 +480,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
               </>
             ) : (
               <>
-                <Copy className="w-3 h-3 text-cyan-400" />
+                <Copy className="w-3 h-3 text-amber-400" />
                 <span className="hidden sm:inline">Copy Text</span>
               </>
             )}

@@ -254,7 +254,7 @@ export function renderInlineWithMath(segment: string): React.ReactNode {
       return (
         <span
           key={idx}
-          className="inline-block align-baseline text-cyan-100"
+          className="inline-block align-baseline text-amber-200"
           dangerouslySetInnerHTML={{ __html: renderKatexHtml(inner, false) }}
         />
       );
@@ -280,7 +280,7 @@ export function renderInlineWithMath(segment: string): React.ReactNode {
       return (
         <code
           key={idx}
-          className="px-1.5 py-0.5 rounded bg-slate-800/90 text-cyan-300 font-mono text-[12px] border border-slate-700/70"
+          className="px-1.5 py-0.5 rounded bg-slate-800/90 text-amber-300 font-mono text-[12px] border border-slate-700/70"
         >
           {part.slice(1, -1)}
         </code>
@@ -301,7 +301,7 @@ export const MathBlock: React.FC<{ latex: string }> = ({ latex }) => {
   const html = renderKatexHtml(cleaned, true);
   return (
     <div
-      className="my-2 px-3 py-2.5 rounded-xl bg-slate-950/90 border border-blue-500/25 text-cyan-100 overflow-x-auto"
+      className="my-2 px-3 py-2.5 rounded-xl katex-equation-card border overflow-x-auto"
       dangerouslySetInnerHTML={{ __html: html }}
     />
   );
@@ -312,7 +312,7 @@ export const EquationFormulaView: React.FC<{ formula: string }> = ({ formula }) 
   const html = renderKatexHtml(latex, true);
   return (
     <div
-      className="px-3.5 py-2.5 rounded-lg bg-slate-900 border border-blue-500/25 text-cyan-100 overflow-x-auto katex-equation-card"
+      className="px-3.5 py-2.5 rounded-lg katex-equation-card border overflow-x-auto"
       title={formula}
       dangerouslySetInnerHTML={{ __html: html }}
     />

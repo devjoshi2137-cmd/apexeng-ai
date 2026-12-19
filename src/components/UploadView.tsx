@@ -122,8 +122,8 @@ export const UploadView: React.FC<UploadViewProps> = ({
             onClick={() => inputRef.current?.click()}
             className={`rounded-2xl border-2 border-dashed p-10 text-center cursor-pointer transition-all ${
               isDragging
-                ? 'border-cyan-400 bg-cyan-500/10'
-                : 'border-slate-700 bg-slate-900/60 hover:border-cyan-500/60 hover:bg-slate-900'
+                ? 'border-amber-400 bg-amber-500/10'
+                : 'glass-card hover:border-amber-500/50'
             }`}
           >
             <input
@@ -137,7 +137,7 @@ export const UploadView: React.FC<UploadViewProps> = ({
                 e.target.value = '';
               }}
             />
-            <div className="w-12 h-12 rounded-2xl bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center mx-auto mb-3 text-cyan-400">
+            <div className="w-12 h-12 rounded-2xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center mx-auto mb-3 text-amber-400">
               <FileUp className="w-6 h-6" />
             </div>
             <p className="text-sm font-semibold text-white">
@@ -206,11 +206,11 @@ export const UploadView: React.FC<UploadViewProps> = ({
                   onClick={() => setProcessingMode(m.id)}
                   className={`p-3 rounded-xl border text-left transition-all ${
                     processingMode === m.id
-                      ? 'bg-cyan-950/40 border-cyan-500/60 text-white shadow-md shadow-cyan-950/30'
-                      : 'bg-slate-900/70 border-slate-800 text-slate-300 hover:border-slate-700'
+                      ? 'bg-amber-500/12 border-amber-500/55 text-white shadow-md shadow-amber-950/20'
+                      : 'glass-subcard text-slate-300'
                   }`}
                 >
-                  <div className="text-xs font-semibold text-cyan-300">{m.title}</div>
+                  <div className="text-xs font-semibold text-amber-300">{m.title}</div>
                   <div className="text-[11px] text-slate-400 mt-1 leading-snug">{m.desc}</div>
                 </button>
               ))}
@@ -259,7 +259,7 @@ export const UploadView: React.FC<UploadViewProps> = ({
             <button
               type="submit"
               disabled={selectedFiles.length === 0 || isUploading}
-              className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center space-x-2 shadow-lg shadow-cyan-600/25 transition-all"
+              className="px-5 py-2.5 rounded-xl btn-amber-copper disabled:opacity-50 text-xs font-semibold flex items-center space-x-2"
             >
               {isUploading ? (
                 <>
@@ -277,15 +277,15 @@ export const UploadView: React.FC<UploadViewProps> = ({
         </form>
 
         {uploadedResults.length > 0 && (
-          <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
+          <div className="rounded-2xl glass-card p-4 space-y-3">
             <div className="flex items-center justify-between">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-cyan-400">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-amber-400">
                 Documents Added
               </h3>
               <button
                 type="button"
                 onClick={onOpenAgent}
-                className="text-xs text-cyan-300 hover:text-cyan-200 flex items-center space-x-1 font-medium"
+                className="text-xs text-amber-300 hover:text-amber-200 flex items-center space-x-1 font-medium"
               >
                 <Sparkles className="w-3.5 h-3.5" />
                 <span>Start Asking Questions</span>

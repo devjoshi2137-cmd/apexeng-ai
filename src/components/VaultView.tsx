@@ -96,7 +96,7 @@ export const VaultView: React.FC<VaultViewProps> = ({
         <button
           type="button"
           onClick={onSwitchToUpload}
-          className="px-4 py-2 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-white text-xs font-semibold shadow-lg shadow-cyan-500/20 transition-all self-start sm:self-auto"
+          className="px-4 py-2 rounded-xl btn-amber-copper text-xs font-semibold self-start sm:self-auto"
         >
           + Upload PDF
         </button>
@@ -127,8 +127,8 @@ export const VaultView: React.FC<VaultViewProps> = ({
       </div>
 
       {filtered.length === 0 ? (
-        <div className="rounded-2xl border border-dashed border-slate-800 bg-slate-900/40 p-12 text-center space-y-2">
-          <Database className="w-8 h-8 text-slate-600 mx-auto" />
+        <div className="rounded-2xl border border-dashed border-slate-800 glass-card p-12 text-center space-y-2">
+          <Database className="w-8 h-8 text-amber-400/70 mx-auto" />
           <p className="text-sm font-medium text-slate-300">No matching documents found</p>
           <p className="text-xs text-slate-500">
             Upload engineering PDFs or clear your active search filters.
@@ -144,10 +144,10 @@ export const VaultView: React.FC<VaultViewProps> = ({
             return (
               <div
                 key={doc.id}
-                className={`rounded-2xl border p-4 transition-all space-y-3 ${
+                className={`rounded-2xl p-4 transition-all space-y-3 ${
                   isSelected
-                    ? 'bg-cyan-950/20 border-cyan-500/40 shadow-lg shadow-cyan-950/30'
-                    : 'bg-slate-900/70 border-slate-800 hover:border-slate-700'
+                    ? 'glass-card border-amber-500/50'
+                    : 'glass-card'
                 }`}
               >
                 <div className="flex items-start justify-between gap-3">
@@ -156,8 +156,8 @@ export const VaultView: React.FC<VaultViewProps> = ({
                       onClick={() => onToggleSelect(doc.id)}
                       className={`p-2.5 rounded-xl cursor-pointer shrink-0 transition-colors ${
                         isSelected
-                          ? 'bg-cyan-500 text-slate-950'
-                          : 'bg-slate-800 text-slate-400 hover:text-white'
+                          ? 'btn-amber-copper'
+                          : 'bg-slate-800 text-slate-400 hover:text-amber-300'
                       }`}
                       title={isSelected ? 'Targeted for queries' : 'Click to target in RAG queries'}
                     >
@@ -279,7 +279,7 @@ export const VaultView: React.FC<VaultViewProps> = ({
                   </div>
                   <div>
                     <div className="text-slate-500 text-[10px]">Sections</div>
-                    <div className="font-semibold text-cyan-300">{doc.chunkCount}</div>
+                    <div className="font-semibold text-amber-300">{doc.chunkCount}</div>
                   </div>
                   <div>
                     <div className="text-slate-500 text-[10px]">Figures</div>
@@ -305,7 +305,7 @@ export const VaultView: React.FC<VaultViewProps> = ({
                       type="checkbox"
                       checked={isSelected}
                       onChange={() => onToggleSelect(doc.id)}
-                      className="rounded border-slate-700 bg-slate-950 text-cyan-500 focus:ring-cyan-500"
+                      className="rounded border-slate-700 bg-slate-950 text-amber-500 focus:ring-amber-500"
                     />
                     <span>Include in active queries</span>
                   </label>
@@ -314,7 +314,7 @@ export const VaultView: React.FC<VaultViewProps> = ({
                     <button
                       type="button"
                       onClick={() => onPreview(doc)}
-                      className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-300 text-xs font-medium flex items-center space-x-1 transition-colors"
+                      className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 text-xs font-medium flex items-center space-x-1 transition-colors"
                     >
                       <Eye className="w-3.5 h-3.5" />
                       <span>Preview</span>
@@ -343,7 +343,7 @@ export const VaultView: React.FC<VaultViewProps> = ({
                           <button
                             type="button"
                             onClick={() => onReindex(doc.id, 'resume')}
-                            className="px-2.5 py-1.5 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/30 text-cyan-300 border border-cyan-500/30 text-xs font-medium flex items-center space-x-1 transition-colors"
+                            className="px-2.5 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 text-xs font-medium flex items-center space-x-1 transition-colors"
                             title="Resume incomplete stages from saved checkpoints"
                           >
                             <PlayCircle className="w-3.5 h-3.5" />

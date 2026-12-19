@@ -11,12 +11,14 @@ import {
   Layers,
   Loader2,
   Menu,
+  Moon,
   RefreshCw,
   Search,
   Send,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
+  Sun,
   Trash2,
   Upload,
   X,
@@ -161,6 +163,23 @@ export default function App() {
   const [health, setHealth] = useState<HealthStatus | null>(null);
 
   const [chatHistory, setChatHistory] = useState<ChatMessage[]>([]);
+  const [theme, setTheme] = useState<'dark' | 'light'>(() => {
+    try {
+      const saved = window.localStorage.getItem('apexeng_theme');
+      return saved === 'light' ? 'light' : 'dark';
+    } catch {
+      return 'dark';
+    }
+  });
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    try {
+      window.localStorage.setItem('apexeng_theme', theme);
+    } catch {
+      // ignore storage errors
+    }
+  }, [theme]);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
@@ -552,7 +571,7 @@ export default function App() {
     <>
       <div className="flex items-center justify-between shrink-0">
         <div className="flex items-center space-x-2">
-          <Layers className="w-4 h-4 text-cyan-400" />
+          <Layers className="w-4 h-4 text-amber-400" />
           <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
             Document Scope
           </h2>
@@ -573,7 +592,7 @@ export default function App() {
                   .map((d) => d.id)
               )
             }
-            className="text-cyan-400 hover:text-cyan-300 hover:underline"
+            className="text-amber-400 hover:text-amber-300 hover:underline"
           >
             Select All
           </button>
@@ -593,7 +612,7 @@ export default function App() {
         type="button"
         disabled={isSidebarUploading}
         onClick={() => fileInputRef.current?.click()}
-        className="w-full py-2.5 px-3 rounded-xl bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 disabled:opacity-60 text-white text-xs font-semibold flex items-center justify-center space-x-2 shadow-lg shadow-cyan-600/20 cursor-pointer transition-all shrink-0"
+        className="w-full py-2.5 px-3 rounded-xl btn-amber-copper disabled:opacity-60 text-xs font-semibold flex items-center justify-center space-x-2 cursor-pointer shrink-0"
       >
         {isSidebarUploading ? (
           <>
@@ -626,7 +645,7 @@ export default function App() {
           value={sidebarSearch}
           onChange={(e) => setSidebarSearch(e.target.value)}
           placeholder="Search uploaded PDFs..."
-          className="w-full bg-slate-950/80 border border-slate-800 rounded-xl pl-8 pr-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500"
+          className="w-full glass-input rounded-xl pl-8 pr-3 py-2 text-xs focus:outline-none focus:border-amber-500/70 transition-colors"
         />
       </div>
 
@@ -649,17 +668,17 @@ export default function App() {
                 onClick={() => toggleDocSelection(doc.id)}
                 className={`p-3 rounded-xl border transition-all cursor-pointer group ${
                   isSelected
-                    ? 'bg-cyan-950/35 border-cyan-500/50 shadow-md shadow-cyan-950/40'
-                    : 'bg-slate-900/70 border-slate-800/90 hover:border-slate-700'
-                } ${isPreviewing ? 'ring-1 ring-blue-400/60' : ''}`}
+                    ? 'bg-amber-500/12 border-amber-500/50 shadow-md shadow-amber-950/30'
+                    : 'glass-subcard'
+                } ${isPreviewing ? 'ring-1 ring-amber-400/70' : ''}`}
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex items-start space-x-2.5 min-w-0 flex-1">
                     <div
                       className={`p-2 rounded-lg shrink-0 mt-0.5 ${
                         isSelected
-                          ? 'bg-cyan-500 text-slate-950'
-                          : 'bg-slate-800 text-slate-400 group-hover:text-slate-200'
+                          ? 'btn-amber-copper'
+                          : 'bg-slate-800/80 text-slate-400 group-hover:text-amber-300'
                       }`}
                     >
                       <FileText className="w-3.5 h-3.5" />
@@ -685,7 +704,7 @@ export default function App() {
                         setPreviewHighlightBox(null);
                         setMobileSidebarOpen(false);
                       }}
-                      className="p-1.5 text-cyan-400 hover:bg-cyan-500/15 rounded-lg transition-colors"
+                      className="p-1.5 text-amber-400 hover:bg-amber-500/15 rounded-lg transition-colors"
                       title="Open integrated PDF reader"
                     >
                       <Eye className="w-3.5 h-3.5" />
@@ -834,9 +853,9 @@ export default function App() {
   );
 
   return (
-    <div className="h-dvh w-screen overflow-hidden flex flex-col app-ambient-bg text-slate-100 font-sans selection:bg-cyan-500/30 selection:text-cyan-100">
+    <div className="h-dvh w-screen overflow-hidden flex flex-col app-ambient-bg font-sans selection:bg-amber-500/30 selection:text-amber-100">
       {/* Fixed Top Header */}
-      <header className="border-b border-white/[0.07] bg-slate-950/75 backdrop-blur-xl px-4 sm:px-6 py-2.5 flex items-center justify-between gap-3 shrink-0 z-30 shadow-[0_4px_24px_rgba(0,0,0,0.35)]">
+      <header className="glass-header px-4 sm:px-6 py-2.5 flex items-center justify-between gap-3 shrink-0 z-30">
         <div className="flex items-center space-x-2.5 min-w-0">
           <button
             type="button"
@@ -847,8 +866,8 @@ export default function App() {
             <Menu className="w-4 h-4" />
           </button>
 
-          <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-gradient-to-tr from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 shrink-0">
-            <Cpu className="w-4 h-4 sm:w-5 sm:h-5 text-white" />
+          <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl btn-amber-copper flex items-center justify-center shrink-0">
+            <Cpu className="w-4 h-4 sm:w-5 sm:h-5 text-white keep-white-ink" />
           </div>
           <div className="min-w-0">
             <h1 className="font-bold text-sm sm:text-base tracking-tight text-white whitespace-nowrap">
@@ -861,13 +880,13 @@ export default function App() {
         </div>
 
         {/* Navigation Tabs */}
-        <nav className="flex items-center space-x-1 bg-slate-900/75 border border-white/[0.08] p-1 rounded-xl shrink-0">
+        <nav className="flex items-center space-x-1 glass-subcard p-1 rounded-xl shrink-0">
           <button
             type="button"
             onClick={() => setActiveTab('agent')}
             className={`px-2.5 sm:px-3.5 py-1.5 rounded-lg text-[11px] sm:text-xs font-medium transition-all flex items-center space-x-1.5 ${
               activeTab === 'agent'
-                ? 'bg-gradient-to-r from-cyan-500 to-blue-600 text-white shadow-md shadow-cyan-500/20'
+                ? 'btn-amber-copper'
                 : 'text-slate-400 hover:text-white hover:bg-white/[0.05]'
             }`}
           >
@@ -879,7 +898,7 @@ export default function App() {
             onClick={() => setActiveTab('vault')}
             className={`px-2.5 sm:px-3.5 py-1.5 rounded-lg text-[11px] sm:text-xs font-medium transition-all flex items-center space-x-1.5 ${
               activeTab === 'vault'
-                ? 'bg-gradient-to-r from-cyan-500 to-blue-600 text-white shadow-md shadow-cyan-500/20'
+                ? 'btn-amber-copper'
                 : 'text-slate-400 hover:text-white hover:bg-white/[0.05]'
             }`}
           >
@@ -891,7 +910,7 @@ export default function App() {
             onClick={() => setActiveTab('upload')}
             className={`px-2.5 sm:px-3.5 py-1.5 rounded-lg text-[11px] sm:text-xs font-medium transition-all flex items-center space-x-1.5 ${
               activeTab === 'upload'
-                ? 'bg-gradient-to-r from-cyan-500 to-blue-600 text-white shadow-md shadow-cyan-500/20'
+                ? 'btn-amber-copper'
                 : 'text-slate-400 hover:text-white hover:bg-white/[0.05]'
             }`}
           >
@@ -900,15 +919,25 @@ export default function App() {
           </button>
         </nav>
 
-        {/* Minimal System Trigger */}
-        <div className="hidden sm:flex items-center shrink-0">
+        {/* Theme Switcher & Minimal Status Pill */}
+        <div className="flex items-center space-x-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+            className="flex items-center justify-center p-2 rounded-xl glass-subcard text-amber-400 hover:text-amber-300 transition-colors"
+            title={theme === 'dark' ? 'Switch to Light Blueprint Theme' : 'Switch to Midnight Navy Theme'}
+            aria-label={theme === 'dark' ? 'Switch to Light Theme' : 'Switch to Dark Theme'}
+          >
+            {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+          </button>
+
           <button
             type="button"
             onClick={() => {
               setShowDiagnosticsModal(true);
               void fetchHealth(true);
             }}
-            className="flex items-center space-x-2 text-xs px-3 py-1.5 rounded-xl border border-white/[0.08] bg-slate-900/75 hover:bg-slate-800/80 text-slate-300 hover:text-white font-medium transition-colors"
+            className="hidden sm:flex items-center space-x-2 text-xs px-3 py-1.5 rounded-xl glass-subcard text-slate-300 hover:text-white font-medium transition-colors"
             title="View connection status and configuration"
           >
             <span
@@ -950,7 +979,7 @@ export default function App() {
 
       {/* Main Viewport Container */}
       <div className="flex-1 min-h-0 flex overflow-hidden relative">
-        <aside className="hidden lg:flex w-80 border-r border-slate-800/90 bg-slate-900/55 p-4 flex-col space-y-3.5 shrink-0 min-h-0 overflow-hidden">
+        <aside className="hidden lg:flex w-80 glass-sidebar p-4 flex-col space-y-3.5 shrink-0 min-h-0 overflow-hidden">
           {renderSidebarContent()}
         </aside>
 
@@ -976,7 +1005,7 @@ export default function App() {
           </div>
         )}
 
-        <main className="flex-1 min-w-0 min-h-0 flex overflow-hidden bg-[#030712]">
+        <main className="flex-1 min-w-0 min-h-0 flex overflow-hidden bg-transparent">
           {activeTab === 'vault' ? (
             <div className="flex-1 min-w-0 min-h-0 flex overflow-hidden">
               <VaultView
@@ -1028,10 +1057,10 @@ export default function App() {
                 {/* Independently Scrollable Chat Feed */}
                 <div className="flex-1 min-h-0 overflow-y-auto p-4 md:p-6 space-y-5">
                   {chatHistory.length === 0 && (
-                    <div className="max-w-3xl mx-auto my-4 rounded-2xl border border-white/[0.08] bg-slate-900/55 backdrop-blur-md p-6 md:p-8 shadow-2xl space-y-6">
+                    <div className="max-w-3xl mx-auto my-4 rounded-2xl glass-card p-6 md:p-8 space-y-6">
                       <div className="flex items-start space-x-4">
-                        <div className="w-12 h-12 rounded-2xl bg-gradient-to-tr from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/25 shrink-0">
-                          <ShieldCheck className="w-6 h-6 text-white" />
+                        <div className="w-12 h-12 rounded-2xl btn-amber-copper flex items-center justify-center shrink-0">
+                          <ShieldCheck className="w-6 h-6 text-white keep-white-ink" />
                         </div>
                         <div className="space-y-1.5">
                           <h2 className="text-xl font-bold text-white tracking-tight">
@@ -1044,19 +1073,19 @@ export default function App() {
                       </div>
 
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-                        <div className="p-3.5 rounded-xl bg-slate-950/55 border border-white/[0.06] hover:border-cyan-500/25 transition-colors">
-                          <div className="font-semibold text-cyan-400 mb-1">Clear Equations &amp; Theory</div>
+                        <div className="p-3.5 rounded-xl glass-subcard">
+                          <div className="font-semibold text-amber-400 mb-1">Clear Equations &amp; Theory</div>
                           <div className="text-[11px] text-slate-400 leading-relaxed">
                             Separates key engineering formulas and variables cleanly from conceptual explanations.
                           </div>
                         </div>
-                        <div className="p-3.5 rounded-xl bg-slate-950/55 border border-white/[0.06] hover:border-blue-500/25 transition-colors">
-                          <div className="font-semibold text-blue-400 mb-1">Diagrams &amp; Tables</div>
+                        <div className="p-3.5 rounded-xl glass-subcard">
+                          <div className="font-semibold text-orange-400 mb-1">Diagrams &amp; Tables</div>
                           <div className="text-[11px] text-slate-400 leading-relaxed">
                             Understands figures, schematics, plots, and engineering data tables directly from pages.
                           </div>
                         </div>
-                        <div className="p-3.5 rounded-xl bg-slate-950/55 border border-white/[0.06] hover:border-emerald-500/25 transition-colors">
+                        <div className="p-3.5 rounded-xl glass-subcard">
                           <div className="font-semibold text-emerald-400 mb-1">Page-Exact Citations</div>
                           <div className="text-[11px] text-slate-400 leading-relaxed">
                             Click any citation card to jump straight to the matching page in the built-in PDF viewer.
@@ -1074,10 +1103,10 @@ export default function App() {
                               key={idx}
                               type="button"
                               onClick={() => void handleRunQuery(q)}
-                              className="text-left p-3.5 rounded-xl bg-slate-950/60 hover:bg-slate-900/90 border border-white/[0.07] hover:border-cyan-500/40 text-xs text-slate-200 transition-all flex items-center justify-between gap-2 group shadow-sm"
+                              className="text-left p-3.5 rounded-xl glass-subcard text-xs text-slate-200 flex items-center justify-between gap-2 group"
                             >
                               <span>{q}</span>
-                              <ChevronRight className="w-4 h-4 text-cyan-400 shrink-0 group-hover:translate-x-0.5 transition-transform" />
+                              <ChevronRight className="w-4 h-4 text-amber-400 shrink-0 group-hover:translate-x-0.5 transition-transform" />
                             </button>
                           ))}
                         </div>
@@ -1094,7 +1123,7 @@ export default function App() {
                       className={`flex flex-col ${msg.type === 'user' ? 'items-end' : 'items-start'}`}
                     >
                       {msg.type === 'user' ? (
-                        <div className="bg-gradient-to-r from-cyan-500 to-blue-600 text-white px-4 py-3 rounded-2xl rounded-tr-sm max-w-2xl shadow-lg shadow-cyan-500/20 text-sm font-medium">
+                        <div className="btn-amber-copper px-4 py-3 rounded-2xl rounded-tr-sm max-w-2xl text-sm font-medium keep-white-ink">
                           {msg.prompt}
                         </div>
                       ) : msg.type === 'error' ? (
@@ -1106,22 +1135,22 @@ export default function App() {
                           </div>
                         </div>
                       ) : (
-                        <div className="bg-slate-900/75 backdrop-blur-md border border-white/[0.08] rounded-2xl rounded-tl-sm p-5 md:p-6 max-w-4xl w-full shadow-2xl space-y-4">
+                        <div className="glass-card rounded-2xl rounded-tl-sm p-5 md:p-6 max-w-4xl w-full space-y-4">
                           {msg.result && (
                             <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-white/[0.07]">
                               <div className="flex flex-wrap items-center gap-2">
                                 <span
                                   className={`inline-flex items-center space-x-1.5 text-[11px] font-medium px-2.5 py-0.5 rounded-full border ${
                                     msg.result.retrievalMode === 'bm25_fallback'
-                                      ? 'bg-amber-500/10 text-amber-300 border-amber-500/25'
-                                      : 'bg-cyan-500/10 text-cyan-300 border-cyan-500/25'
+                                      ? 'bg-orange-500/12 text-orange-300 border-orange-500/30'
+                                      : 'bg-amber-500/12 text-amber-300 border-amber-500/30'
                                   }`}
                                 >
                                   <span
                                     className={`w-1.5 h-1.5 rounded-full ${
                                       msg.result.retrievalMode === 'bm25_fallback'
-                                        ? 'bg-amber-400'
-                                        : 'bg-cyan-400'
+                                        ? 'bg-orange-400'
+                                        : 'bg-amber-400'
                                     }`}
                                   />
                                   <span>
@@ -1171,11 +1200,11 @@ export default function App() {
 
                           {/* Dedicated Key Equations & Formulas Block */}
                           {msg.result?.equations && msg.result.equations.length > 0 && (
-                            <div className="bg-slate-950/60 rounded-xl p-4 border border-blue-500/25 space-y-3 shadow-inner">
+                            <div className="equation-shell rounded-xl p-4 space-y-3">
                               <div className="flex items-center justify-between">
                                 <div className="flex items-center space-x-2">
-                                  <Sparkles className="w-3.5 h-3.5 text-blue-400" />
-                                  <h4 className="text-xs font-semibold tracking-wide text-blue-300">
+                                  <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+                                  <h4 className="text-xs font-semibold tracking-wide text-amber-300">
                                     Key Equations &amp; Formulas
                                   </h4>
                                 </div>
@@ -1187,14 +1216,14 @@ export default function App() {
                                 {msg.result.equations.map((eq, idx) => (
                                   <div
                                     key={idx}
-                                    className="rounded-xl bg-slate-900/80 border border-white/[0.06] p-3.5 space-y-1.5"
+                                    className="rounded-xl glass-subcard p-3.5 space-y-1.5"
                                   >
                                     <div className="flex items-center justify-between gap-2">
-                                      <span className="text-xs font-semibold text-blue-300">
+                                      <span className="text-xs font-semibold text-amber-300">
                                         {eq.name || `Equation ${idx + 1}`}
                                       </span>
                                       {eq.sourcePage && (
-                                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-cyan-500/10 text-cyan-300 border border-cyan-500/20 font-medium">
+                                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/12 text-amber-300 border border-amber-500/25 font-medium">
                                           {eq.sourcePage}
                                         </span>
                                       )}
@@ -1212,20 +1241,20 @@ export default function App() {
                           )}
 
                           {msg.result?.visualLimitations && (
-                            <div className="rounded-xl border border-slate-700/80 bg-slate-900/75 p-3 flex items-start space-x-2 text-xs text-slate-300">
-                              <Eye className="w-4 h-4 text-cyan-400 shrink-0 mt-0.5" />
+                            <div className="rounded-xl glass-subcard p-3 flex items-start space-x-2 text-xs text-slate-300">
+                              <Eye className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
                               <div>
-                                <span className="font-semibold text-cyan-300">Visual Analysis Note: </span>
+                                <span className="font-semibold text-amber-300">Visual Analysis Note: </span>
                                 {renderInlineWithMath(msg.result.visualLimitations)}
                               </div>
                             </div>
                           )}
 
                           {msg.result?.keyParameters && msg.result.keyParameters.length > 0 && (
-                            <div className="bg-slate-950/85 rounded-xl p-3.5 border border-slate-800">
+                            <div className="glass-subcard rounded-xl p-3.5">
                               <div className="flex items-center space-x-2 mb-2.5">
-                                <Zap className="w-3.5 h-3.5 text-cyan-400" />
-                                <h4 className="text-[11px] font-semibold uppercase tracking-wider text-cyan-400">
+                                <Zap className="w-3.5 h-3.5 text-amber-400" />
+                                <h4 className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">
                                   Extracted Key Parameters
                                 </h4>
                               </div>
@@ -1242,7 +1271,7 @@ export default function App() {
                                       {renderInlineWithMath(param.value)}
                                     </span>
                                     {param.sourcePage && (
-                                      <span className="text-[10px] text-cyan-400/80 mt-0.5">
+                                      <span className="text-[10px] text-amber-400/90 mt-0.5">
                                         {param.sourcePage}
                                       </span>
                                     )}
@@ -1269,10 +1298,10 @@ export default function App() {
                                     key={idx}
                                     type="button"
                                     onClick={() => void handleRunQuery(suggestion)}
-                                    className="text-xs bg-slate-800/70 hover:bg-slate-800 text-cyan-300 px-3 py-1.5 rounded-lg border border-slate-700/80 transition-all flex items-center space-x-1"
+                                    className="text-xs glass-subcard text-amber-300 px-3 py-1.5 rounded-lg transition-all flex items-center space-x-1"
                                   >
                                     <span>{suggestion}</span>
-                                    <ChevronRight className="w-3 h-3 text-cyan-400" />
+                                    <ChevronRight className="w-3 h-3 text-amber-400" />
                                   </button>
                                 ))}
                               </div>
@@ -1284,8 +1313,8 @@ export default function App() {
                   ))}
 
                   {isQuerying && (
-                    <div className="flex items-center space-x-3 bg-slate-900/70 p-4 rounded-xl border border-slate-800 max-w-md">
-                      <RefreshCw className="w-4 h-4 text-cyan-400 animate-spin shrink-0" />
+                    <div className="flex items-center space-x-3 glass-card p-4 rounded-xl max-w-md">
+                      <RefreshCw className="w-4 h-4 text-amber-400 animate-spin shrink-0" />
                       <div className="flex flex-col space-y-0.5">
                         <span className="text-xs font-medium text-white">
                           Searching documents & deriving answer...
@@ -1301,14 +1330,14 @@ export default function App() {
                 </div>
 
                 {/* Fixed Bottom Query Composer */}
-                <div className="border-t border-white/[0.07] bg-slate-950/80 backdrop-blur-xl p-3.5 md:p-4 space-y-2.5 shrink-0">
+                <div className="glass-composer p-3.5 md:p-4 space-y-2.5 shrink-0">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center space-x-2">
                       <span className="text-[11px] text-slate-400 font-medium">Focus:</span>
                       <select
                         value={queryMode}
                         onChange={(e) => setQueryMode(e.target.value)}
-                        className="bg-slate-900/90 border border-white/[0.09] rounded-lg text-xs text-slate-200 px-2.5 py-1.5 focus:outline-none focus:border-cyan-500 transition-colors"
+                        className="glass-input rounded-lg text-xs px-2.5 py-1.5 focus:outline-none focus:border-amber-500 transition-colors"
                       >
                         <option value="Comprehensive Answer">Comprehensive Answer</option>
                         <option value="Diagram & Visual Analysis">Diagram & Visual Analysis</option>
@@ -1320,10 +1349,10 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => setShowSettingsModal(true)}
-                        className="px-2.5 py-1.5 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-white/[0.09] text-[11px] text-slate-300 flex items-center space-x-1.5 transition-colors"
+                        className="px-2.5 py-1.5 rounded-lg glass-subcard text-[11px] text-slate-300 flex items-center space-x-1.5 transition-colors"
                         title="Adjust search and response preferences"
                       >
-                        <SlidersHorizontal className="w-3 h-3 text-cyan-400" />
+                        <SlidersHorizontal className="w-3 h-3 text-amber-400" />
                         <span>Preferences</span>
                       </button>
                     </div>
@@ -1347,13 +1376,13 @@ export default function App() {
                         }
                       }}
                       placeholder="Ask an engineering question, request equations, or explore figures..."
-                      className="flex-1 bg-slate-900/90 border border-white/[0.09] rounded-xl px-4 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500/70 focus:ring-2 focus:ring-cyan-500/15 shadow-inner transition-all"
+                      className="flex-1 glass-input rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:border-amber-500/80 focus:ring-2 focus:ring-amber-500/20 shadow-inner transition-all"
                     />
                     <button
                       type="button"
                       onClick={() => void handleRunQuery()}
                       disabled={isQuerying || !promptInput.trim()}
-                      className="bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 disabled:opacity-50 text-white px-4 sm:px-5 py-2.5 rounded-xl font-semibold text-xs sm:text-sm transition-all flex items-center space-x-2 shadow-lg shadow-cyan-500/20 shrink-0"
+                      className="btn-amber-copper disabled:opacity-50 px-4 sm:px-5 py-2.5 rounded-xl font-semibold text-xs sm:text-sm flex items-center space-x-2 shrink-0"
                     >
                       <span className="hidden sm:inline">Ask AI</span>
                       <Send className="w-4 h-4" />

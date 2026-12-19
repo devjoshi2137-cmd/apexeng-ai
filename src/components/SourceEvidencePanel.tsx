@@ -83,7 +83,7 @@ export const SourceEvidencePanel: React.FC<SourceEvidencePanelProps> = ({
   return (
     <div className="border-t border-slate-800/80 pt-3.5 space-y-2.5">
       <div className="flex items-center justify-between">
-        <span className="text-[11px] font-semibold uppercase tracking-wider text-cyan-400 flex items-center space-x-1.5">
+        <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400 flex items-center space-x-1.5">
           <BookOpen className="w-3.5 h-3.5" />
           <span>Source Evidence ({citations.length}) — Click to inspect exact PDF page</span>
         </span>
@@ -104,7 +104,7 @@ export const SourceEvidencePanel: React.FC<SourceEvidencePanelProps> = ({
           return (
             <div
               key={`${cite.chunkId || idx}-${idx}`}
-              className="rounded-xl border border-slate-800 bg-slate-950/90 hover:border-cyan-500/45 transition-all p-3 flex flex-col justify-between gap-2.5 group"
+              className="rounded-xl glass-subcard p-3 flex flex-col justify-between gap-2.5 group"
             >
               <div className="flex items-start gap-3">
                 {/* Thumbnail / PDF Page Preview */}
@@ -150,7 +150,7 @@ export const SourceEvidencePanel: React.FC<SourceEvidencePanelProps> = ({
                     <div className="text-xs font-semibold text-white truncate" title={cite.documentName}>
                       {cite.documentName}
                     </div>
-                    <div className="text-[11px] text-cyan-400 font-medium">
+                    <div className="text-[11px] text-amber-400 font-medium">
                       Page {cite.pageNumber}
                       {cite.sectionTitle ? ` • ${cite.sectionTitle}` : ''}
                       {cite.figureNumber ? ` • ${cite.figureNumber}` : ''}
@@ -205,7 +205,7 @@ export const SourceEvidencePanel: React.FC<SourceEvidencePanelProps> = ({
                         messageId,
                       });
                     }}
-                    className="px-2.5 py-1 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/30 text-cyan-300 border border-cyan-500/30 text-[11px] font-medium flex items-center space-x-1 transition-colors disabled:opacity-40"
+                    className="px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 text-[11px] font-medium flex items-center space-x-1 transition-colors disabled:opacity-40"
                   >
                     <Eye className="w-3 h-3" />
                     <span>View PDF Pg {cite.pageNumber}</span>

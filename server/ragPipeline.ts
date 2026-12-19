@@ -1087,7 +1087,7 @@ export async function runHybridRAGQuery(params: {
         qdrantConnected: vectorSelection.status.qdrant.connected,
       },
     };
-  } else if (!anyDocsHaveVectors && !storeHasVectors) {
+  } else if (!anyDocsHaveVectors) {
     diagnostics.stages.vectorRetrieval = {
       status: 'skipped',
       latencyMs: Date.now() - vecStart,
@@ -1095,7 +1095,7 @@ export async function runHybridRAGQuery(params: {
       collection: vectorSelection.status.indexOrCollection,
       candidateCount: 0,
       topScore: 0,
-      error: `No vectors stored yet in ${targetLabel} for selected document(s) (Embeddings Pending — using BM25 retrieval).`,
+      error: `No vectors stored yet in ${targetLabel} for selected document(s) (using BM25 retrieval).`,
       details: {
         provider: vectorSelection.provider,
         distance: vectorSelection.status.distance || 'cosine',

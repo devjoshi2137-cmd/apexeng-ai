@@ -1326,10 +1326,10 @@ export default function App() {
                                     className="bg-slate-900 p-2.5 rounded-lg border border-slate-800/90 flex flex-col"
                                   >
                                     <span className="text-[10px] text-slate-400">
-                                      {param.parameter}
+                                      {renderInlineWithMath(param.parameter)}
                                     </span>
                                     <span className="text-xs font-bold text-white mt-0.5">
-                                      {param.value}
+                                      {renderInlineWithMath(param.value)}
                                     </span>
                                     {param.sourcePage && (
                                       <span className="text-[10px] text-cyan-400/80 mt-0.5">

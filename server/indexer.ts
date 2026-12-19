@@ -1,7 +1,12 @@
 import { bm25Index } from './bm25.js';
 import { buildVisualAndOcrChunks, chunkExtractedPages } from './chunker.js';
 import { config } from './config.js';
-import { generateDocumentEmbeddings, isRateLimitError, parseRetryDelayMs } from './embeddings.js';
+import {
+  generateDocumentEmbeddings,
+  isDailyQuotaError,
+  isRateLimitError,
+  parseRetryDelayMs,
+} from './embeddings.js';
 import { ocrEngine } from './ocr.js';
 import {
   detectVisualPagesFromPdf,
@@ -742,9 +747,10 @@ export async function processAndIndexDocument(
     }
 
     // Select priority text chunks for dense vectors:
-    // - Always keep all chunks on short/medium docs (<= 40 chunks)
-    // - On large textbooks (> 40 chunks), embed technical body sections FIRST and skip dot-leader TOC/index chunks (already searchable via BM25)
-    const denseTextTargetChunks = (
+    // - Always keep all chunks on small/medium PDFs (<= 180 body chunks)
+    // - On giant textbooks (> 180 body chunks) in Fast Indexing mode, sample 180 evenly distributed chunks across ALL chapters
+    //   so 1 book uses <20% of Gemini's 1,000/day Free Tier quota while giving full-book Pinecone + 100% BM25 Hybrid search!
+    const sortedPriorityChunks = (
       textChunks.length > 40
         ? textChunks.filter((c) => c.chunkRole !== 'toc' && c.chunkRole !== 'index')
         : textChunks
@@ -754,6 +760,29 @@ export async function processAndIndexDocument(
         const rank = (role?: string) => (role === 'body' || !role ? 0 : role === 'front_matter' ? 1 : 2);
         return rank(a.chunkRole) - rank(b.chunkRole);
       });
+
+    const FAST_TEXTBOOK_VECTOR_BUDGET = 180;
+    let denseTextTargetChunks = sortedPriorityChunks;
+    if (pCfg.processingMode === 'fast' && sortedPriorityChunks.length > FAST_TEXTBOOK_VECTOR_BUDGET) {
+      const selected: DocumentChunk[] = [];
+      const selectedIds = new Set<string>();
+      const frontCount = Math.min(30, sortedPriorityChunks.length);
+      for (let i = 0; i < frontCount; i++) {
+        selected.push(sortedPriorityChunks[i]);
+        selectedIds.add(sortedPriorityChunks[i].id);
+      }
+      const remainingPool = sortedPriorityChunks.slice(frontCount);
+      const remainingNeed = FAST_TEXTBOOK_VECTOR_BUDGET - selected.length;
+      const step = remainingPool.length / Math.max(1, remainingNeed);
+      for (let k = 0; k < remainingNeed && Math.floor(k * step) < remainingPool.length; k++) {
+        const cand = remainingPool[Math.floor(k * step)];
+        if (!selectedIds.has(cand.id)) {
+          selected.push(cand);
+          selectedIds.add(cand.id);
+        }
+      }
+      denseTextTargetChunks = selected;
+    }
 
     // Check if target text chunks already have valid exact-dimension cached embeddings
     const cachedTextCount = denseTextTargetChunks.filter(
@@ -913,7 +942,7 @@ export async function processAndIndexDocument(
           const isVecErr = Boolean(upsertError);
 
           // If Free-Tier 429 rate limit hit during bulk embedding, keep BM25 + any streamed vectors Search Ready
-          // immediately and auto-continue remaining vectors in the background after quota cooldown!
+          // immediately; only auto-schedule background continuation for short TPM cooldowns (not 1,000/day exhaustion).
           if (!isVecErr && isRateLimitError(finalErr) && cp.textBm25Done) {
             if (cp.stageErrors) {
               delete cp.stageErrors.embeddingsGenerated;
@@ -921,13 +950,16 @@ export async function processAndIndexDocument(
             }
             cp.lastError = undefined;
             const hasVectors = upsertedList.length > 0;
+            const dailyQuotaHit = isDailyQuotaError(finalErr);
             metrics.textIndexed = hasVectors;
             metrics.vectorsStored = upsertedList.length;
             storage.saveCheckpoint(docId, cp);
 
             const cooldownMs = parseRetryDelayMs(finalErr) ?? 22_000;
             const cooldownSec = Math.max(5, Math.round(cooldownMs / 1000));
-            options?.onScheduleContinuation?.(cooldownMs);
+            if (!dailyQuotaHit) {
+              options?.onScheduleContinuation?.(cooldownMs);
+            }
             const pctNow = hasVectors
               ? Math.max(35, Math.min(95, Math.round(30 + (upsertedList.length / Math.max(1, denseTextTargetChunks.length)) * 65)))
               : 100;
@@ -935,9 +967,13 @@ export async function processAndIndexDocument(
               'text_indexed',
               'completed',
               pctNow,
-              hasVectors
-                ? `Search Ready (${upsertedList.length}/${denseTextTargetChunks.length} vectors live in ${vectorProviderLabel} + full BM25). Remaining chunks queued after ${cooldownSec}s cooldown.`
-                : `BM25 Search Ready (${textChunks.length} chunks). ${vectorProviderLabel} embeddings queued automatically after ${cooldownSec}s Gemini cooldown.`,
+              dailyQuotaHit
+                ? hasVectors
+                  ? `Search Ready (${upsertedList.length}/${denseTextTargetChunks.length} vectors live in ${vectorProviderLabel} + full BM25). Gemini Free Tier daily limit reached; click Resume after quota reset.`
+                  : `BM25 Search Ready (${textChunks.length} chunks). Gemini Free Tier daily embedding limit (1,000/day) reached; click Resume after daily reset.`
+                : hasVectors
+                  ? `Search Ready (${upsertedList.length}/${denseTextTargetChunks.length} vectors live in ${vectorProviderLabel} + full BM25). Remaining chunks queued after ${cooldownSec}s cooldown.`
+                  : `BM25 Search Ready (${textChunks.length} chunks). ${vectorProviderLabel} embeddings queued automatically after ${cooldownSec}s Gemini cooldown.`,
               {
                 textIndexed: hasVectors,
                 bm25Indexed: true,

@@ -73,6 +73,8 @@ export function getGeminiClient(): GoogleGenAI {
   return clientInstance;
 }
 
+let lastEmbeddingVerifiedAt = 0;
+
 export async function checkGeminiStatus(forceProbe = false): Promise<GeminiStatusReport> {
   if (forceProbe) {
     reloadConfig();
@@ -135,25 +137,38 @@ export async function checkGeminiStatus(forceProbe = false): Promise<GeminiStatu
   let visionAvailable = false;
   let visionError: string | undefined;
 
-  // 1. Validate embedding model with a real API embedContent call
-  try {
-    const probe = await ai.models.embedContent({
-      model: config.geminiEmbeddingModel,
-      contents: ['apexeng health probe'],
-      config: {
-        taskType: 'RETRIEVAL_QUERY',
-        outputDimensionality: config.geminiEmbeddingDim,
-      },
-    });
-    const vec = probe.embeddings?.[0]?.values;
-    if (Array.isArray(vec) && vec.length === config.geminiEmbeddingDim) {
-      embeddingAvailable = true;
-      embeddingDimensions = vec.length;
-    } else {
-      embeddingError = `Embedding model "${config.geminiEmbeddingModel}" returned unexpected dimension (${vec?.length ?? 0} vs ${config.geminiEmbeddingDim}).`;
+  // 1. Validate embedding model cleanly without burning 1,000/day Free Tier quota on every page reload
+  const prevReport =
+    cachedGeminiStatus && cachedGeminiStatus.keyUsed === config.geminiApiKey
+      ? cachedGeminiStatus.report
+      : undefined;
+  if (
+    prevReport?.embeddingModelStatus.available &&
+    Date.now() - lastEmbeddingVerifiedAt < 900_000
+  ) {
+    embeddingAvailable = true;
+    embeddingDimensions = prevReport.embeddingModelStatus.dimensions ?? config.geminiEmbeddingDim;
+  } else {
+    try {
+      const probe = await ai.models.embedContent({
+        model: config.geminiEmbeddingModel,
+        contents: ['apexeng health probe'],
+        config: {
+          taskType: 'RETRIEVAL_QUERY',
+          outputDimensionality: config.geminiEmbeddingDim,
+        },
+      });
+      const vec = probe.embeddings?.[0]?.values;
+      if (Array.isArray(vec) && vec.length === config.geminiEmbeddingDim) {
+        embeddingAvailable = true;
+        embeddingDimensions = vec.length;
+        lastEmbeddingVerifiedAt = Date.now();
+      } else {
+        embeddingError = `Embedding model "${config.geminiEmbeddingModel}" returned unexpected dimension (${vec?.length ?? 0} vs ${config.geminiEmbeddingDim}).`;
+      }
+    } catch (err) {
+      embeddingError = err instanceof Error ? err.message : String(err);
     }
-  } catch (err) {
-    embeddingError = err instanceof Error ? err.message : String(err);
   }
 
   // 2. Validate selected Vision / Generation model with a real API generateContent request
@@ -198,11 +213,6 @@ export async function checkGeminiStatus(forceProbe = false): Promise<GeminiStatu
   const isModelErr =
     /not found|404|not_found|unexpected dimension/i.test(combinedErr) ||
     (!isTransientBusyErr && /unsupported|model.*not.*found/i.test(combinedErr));
-
-  const prevReport =
-    cachedGeminiStatus && cachedGeminiStatus.keyUsed === config.geminiApiKey
-      ? cachedGeminiStatus.report
-      : undefined;
   if (!embeddingAvailable && isTransientBusyErr && prevReport?.embeddingModelStatus.available) {
     embeddingAvailable = true;
     embeddingDimensions = prevReport.embeddingModelStatus.dimensions ?? config.geminiEmbeddingDim;
@@ -256,7 +266,7 @@ export async function checkGeminiStatus(forceProbe = false): Promise<GeminiStatu
   cachedGeminiStatus = {
     report,
     keyUsed: config.geminiApiKey,
-    expiresAt: Date.now() + (state === 'CONNECTED' ? 45_000 : 12_000),
+    expiresAt: Date.now() + (state === 'CONNECTED' ? 300_000 : 20_000),
   };
   return report;
 }
@@ -318,9 +328,23 @@ export function parseRetryDelayMs(err: unknown): number | null {
   return null;
 }
 
+export function isDailyQuotaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/requests per day|EmbedContentRequestsPerDay|PerDayPerUser|daily.*limit/i.test(msg)) {
+    return true;
+  }
+  if (/retry in\s+\d+h/i.test(msg)) return true;
+  const mJson = msg.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i);
+  if (mJson && parseFloat(mJson[1]) > 300) return true;
+  return false;
+}
+
 function summarizeEmbeddingError(model: string, err: unknown): string {
   const msg = err instanceof Error ? err.message : String(err);
   if (/429|RESOURCE_EXHAUSTED|quota/i.test(msg)) {
+    if (isDailyQuotaError(err)) {
+      return `Gemini Free Tier daily embedding limit (1,000 requests/day) reached for ${model}. Full BM25 search remains active; retry after daily reset.`;
+    }
     const delay = parseRetryDelayMs(err);
     const delaySec = delay ? Math.round(delay / 1000) : 20;
     return `Gemini Free Tier embedding rate limit reached (${model}, 30k tokens/min). Partial progress checkpointed; retry in ~${delaySec}s.`;
@@ -373,6 +397,9 @@ async function embedBatchWithRetry(
     } catch (err) {
       lastErr = err;
       if (attempt < maxRetries && isRetryableError(err)) {
+        if (isDailyQuotaError(err)) {
+          break;
+        }
         const parsedDelay = parseRetryDelayMs(err);
         // When streaming bulk chunks with background continuation, don't stall the upload worker sleeping 20-80s on 429 cooldowns
         if (

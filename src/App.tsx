@@ -1,11 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, AlertCircle,
+import {
+  AlertCircle,
   AlertTriangle,
   BookOpen,
   CheckCircle2,
   ChevronRight,
   Cpu,
-  Database,
   Eye,
   FileText,
   Layers,
@@ -24,7 +24,6 @@ import { Activity, AlertCircle,
   Zap,
 } from 'lucide-react';
 import { ConfigDiagnosticsModal } from './components/ConfigDiagnosticsModal';
-import { DiagnosticsPanel } from './components/DiagnosticsPanel';
 import { EquationFormulaView, MathBlock, renderInlineWithMath } from './components/MathRenderer';
 import { PdfViewer } from './components/PdfViewer';
 import {
@@ -538,49 +537,16 @@ export default function App() {
     );
   };
 
-  const getGeminiBadge = () => {
-    if (serverOffline || !health) {
-      return {
-        label: 'Server Offline',
-        cls: 'text-red-300 bg-red-500/15 border-red-500/30',
-        title: 'Cannot reach backend server',
-      };
-    }
-    switch (health.gemini.state) {
-      case 'CONNECTED':
-        return {
-          label: 'Gemini OK',
-          cls: 'text-emerald-400 bg-emerald-500/10 border-emerald-500/25',
-          title: `CONNECTED (${health.gemini.generationModel}, ${health.gemini.embeddingModel})`,
-        };
-      case 'KEY_MISSING':
-        return {
-          label: 'Key Missing',
-          cls: 'text-amber-300 bg-amber-500/10 border-amber-500/25',
-          title: health.gemini.error || 'KEY_MISSING: Set GEMINI_API_KEY in .env / .env.local',
-        };
-      case 'KEY_INVALID':
-        return {
-          label: 'Invalid Key',
-          cls: 'text-red-300 bg-red-500/15 border-red-500/30',
-          title: health.gemini.error || 'KEY_INVALID: GEMINI_API_KEY was rejected by Gemini API',
-        };
-      case 'MODEL_UNAVAILABLE':
-        return {
-          label: 'Model Unavailable',
-          cls: 'text-amber-300 bg-amber-500/15 border-amber-500/30',
-          title: health.gemini.error || 'MODEL_UNAVAILABLE: Configured Gemini model unavailable',
-        };
-      default:
-        return {
-          label: 'Gemini Unavailable',
-          cls: 'text-red-300 bg-red-500/15 border-red-500/30',
-          title: health.gemini.error || 'API_UNAVAILABLE: Gemini API unreachable',
-        };
-    }
-  };
+  const isSystemHealthy =
+    !serverOffline &&
+    health?.gemini?.state === 'CONNECTED' &&
+    Boolean(health?.vectorStore?.connected || health?.pinecone?.connected || health?.qdrant?.connected);
 
-  const geminiBadge = getGeminiBadge();
+  const systemStatusLabel = serverOffline || !health
+    ? 'Offline'
+    : isSystemHealthy
+      ? 'Ready'
+      : 'Check Setup';
 
   const renderSidebarContent = () => (
     <>
@@ -668,7 +634,7 @@ export default function App() {
         {filteredSidebarDocs.length === 0 ? (
           <div className="text-center py-8 px-3 text-xs text-slate-500 border border-dashed border-slate-800 rounded-xl">
             {documents.length === 0
-              ? 'No PDFs uploaded yet. Upload an engineering PDF to start Multimodal Hybrid RAG indexing.'
+              ? 'No PDFs uploaded yet. Upload an engineering PDF to ask technical questions.'
               : 'No documents match your filter.'}
           </div>
         ) : (
@@ -741,23 +707,9 @@ export default function App() {
                       <span className="inline-flex items-center space-x-1 text-emerald-400 font-medium truncate">
                         <CheckCircle2 className="w-3 h-3 shrink-0" />
                         <span className="truncate">
-                          {doc.multimodalStatus === 'skipped'
-                            ? `Search Ready (${doc.chunkCount})`
-                            : `Multimodal Ready (${doc.chunkCount})`}
+                          Ready ({doc.chunkCount} sections)
                         </span>
                       </span>
-                      {doc.multimodalStatus === 'skipped' && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleReindexDoc(doc.id, 'retry_vision');
-                          }}
-                          className="text-cyan-400 hover:underline shrink-0"
-                        >
-                          Scan Visuals
-                        </button>
-                      )}
                     </div>
                   )}
                   {doc.status === 'text_indexed' && (
@@ -775,14 +727,14 @@ export default function App() {
                             ? doc.textChunkCount > 0 &&
                               doc.embeddedChunkCount > 0 &&
                               doc.embeddedChunkCount < doc.textChunkCount
-                              ? `Search Ready (${doc.embeddedChunkCount}/${doc.textChunkCount} vecs)`
-                              : `Text Indexed (${doc.progress}%)`
+                              ? `Indexing (${Math.round((doc.embeddedChunkCount / doc.textChunkCount) * 100)}%)`
+                              : `Ready (${doc.chunkCount} sections)`
                             : doc.stageErrors?.embeddingsGenerated &&
                                 !/rate limit|daily.*(?:limit|quota)|cooldown/i.test(
                                   doc.stageErrors.embeddingsGenerated.message || ''
                                 )
-                              ? 'Embeddings Failed'
-                              : `BM25 Ready (${doc.chunkCount})`}
+                              ? 'Partial Index'
+                              : `Ready (${doc.chunkCount} sections)`}
                         </span>
                       </span>
                       {(doc.multimodalStatus === 'failed' ||
@@ -796,7 +748,7 @@ export default function App() {
                           }}
                           className="text-cyan-400 hover:underline shrink-0"
                         >
-                          {doc.textIndexed ? 'Resume Visuals' : 'Resume'}
+                          Resume
                         </button>
                       )}
                     </div>
@@ -882,9 +834,9 @@ export default function App() {
   );
 
   return (
-    <div className="h-dvh w-screen overflow-hidden flex flex-col bg-[#04091a] text-slate-100 font-sans selection:bg-cyan-500 selection:text-slate-950">
+    <div className="h-dvh w-screen overflow-hidden flex flex-col app-ambient-bg text-slate-100 font-sans selection:bg-cyan-500/30 selection:text-cyan-100">
       {/* Fixed Top Header */}
-      <header className="border-b border-slate-800/90 bg-slate-950/95 backdrop-blur-md px-3 sm:px-5 py-2.5 flex items-center justify-between gap-3 shrink-0 z-30">
+      <header className="border-b border-white/[0.07] bg-slate-950/75 backdrop-blur-xl px-4 sm:px-6 py-2.5 flex items-center justify-between gap-3 shrink-0 z-30 shadow-[0_4px_24px_rgba(0,0,0,0.35)]">
         <div className="flex items-center space-x-2.5 min-w-0">
           <button
             type="button"
@@ -899,53 +851,48 @@ export default function App() {
             <Cpu className="w-4 h-4 sm:w-5 sm:h-5 text-white" />
           </div>
           <div className="min-w-0">
-            <div className="flex items-center space-x-2">
-              <h1 className="font-bold text-sm sm:text-base tracking-tight text-white whitespace-nowrap">
-                ApexEng AI
-              </h1>
-              <span className="hidden md:inline-block text-[10px] uppercase tracking-wider bg-cyan-500/10 text-cyan-400 font-semibold px-2 py-0.5 rounded border border-cyan-500/20">
-                Multimodal Hybrid RAG
-              </span>
-            </div>
-            <p className="hidden sm:block text-[10px] text-slate-400 truncate">
-              Text + Diagrams + OCR + Gemini Vision + {health?.vectorStore?.activeProvider === 'pinecone' ? 'Pinecone' : health?.vectorStore?.activeProvider === 'qdrant' ? 'Qdrant' : 'Vector DB'} + RRF
+            <h1 className="font-bold text-sm sm:text-base tracking-tight text-white whitespace-nowrap">
+              ApexEng AI
+            </h1>
+            <p className="hidden sm:block text-[11px] text-slate-400 truncate">
+              Engineering Document Intelligence
             </p>
           </div>
         </div>
 
         {/* Navigation Tabs */}
-        <nav className="flex items-center space-x-1 bg-slate-900/90 p-1 rounded-xl border border-slate-800 shrink-0">
+        <nav className="flex items-center space-x-1 bg-slate-900/75 border border-white/[0.08] p-1 rounded-xl shrink-0">
           <button
             type="button"
             onClick={() => setActiveTab('agent')}
-            className={`px-2 sm:px-3.5 py-1.5 rounded-lg text-[11px] sm:text-xs font-medium transition-all flex items-center space-x-1.5 ${
+            className={`px-2.5 sm:px-3.5 py-1.5 rounded-lg text-[11px] sm:text-xs font-medium transition-all flex items-center space-x-1.5 ${
               activeTab === 'agent'
-                ? 'bg-gradient-to-r from-cyan-600 to-blue-600 text-white shadow-md shadow-cyan-600/25'
-                : 'text-slate-400 hover:text-white hover:bg-slate-800/80'
+                ? 'bg-gradient-to-r from-cyan-500 to-blue-600 text-white shadow-md shadow-cyan-500/20'
+                : 'text-slate-400 hover:text-white hover:bg-white/[0.05]'
             }`}
           >
             <Sparkles className="w-3.5 h-3.5" />
-            <span>Agent</span>
+            <span>Assistant</span>
           </button>
           <button
             type="button"
             onClick={() => setActiveTab('vault')}
-            className={`px-2 sm:px-3.5 py-1.5 rounded-lg text-[11px] sm:text-xs font-medium transition-all flex items-center space-x-1.5 ${
+            className={`px-2.5 sm:px-3.5 py-1.5 rounded-lg text-[11px] sm:text-xs font-medium transition-all flex items-center space-x-1.5 ${
               activeTab === 'vault'
-                ? 'bg-gradient-to-r from-cyan-600 to-blue-600 text-white shadow-md shadow-cyan-600/25'
-                : 'text-slate-400 hover:text-white hover:bg-slate-800/80'
+                ? 'bg-gradient-to-r from-cyan-500 to-blue-600 text-white shadow-md shadow-cyan-500/20'
+                : 'text-slate-400 hover:text-white hover:bg-white/[0.05]'
             }`}
           >
             <BookOpen className="w-3.5 h-3.5" />
-            <span>Vault ({documents.length})</span>
+            <span>Library ({documents.length})</span>
           </button>
           <button
             type="button"
             onClick={() => setActiveTab('upload')}
-            className={`px-2 sm:px-3.5 py-1.5 rounded-lg text-[11px] sm:text-xs font-medium transition-all flex items-center space-x-1.5 ${
+            className={`px-2.5 sm:px-3.5 py-1.5 rounded-lg text-[11px] sm:text-xs font-medium transition-all flex items-center space-x-1.5 ${
               activeTab === 'upload'
-                ? 'bg-gradient-to-r from-cyan-600 to-blue-600 text-white shadow-md shadow-cyan-600/25'
-                : 'text-slate-400 hover:text-white hover:bg-slate-800/80'
+                ? 'bg-gradient-to-r from-cyan-500 to-blue-600 text-white shadow-md shadow-cyan-500/20'
+                : 'text-slate-400 hover:text-white hover:bg-white/[0.05]'
             }`}
           >
             <Upload className="w-3.5 h-3.5" />
@@ -953,73 +900,28 @@ export default function App() {
           </button>
         </nav>
 
-        {/* System Status & Indexed Count */}
-        <div className="hidden sm:flex items-center space-x-2 shrink-0">
+        {/* Minimal System Trigger */}
+        <div className="hidden sm:flex items-center shrink-0">
           <button
             type="button"
             onClick={() => {
               setShowDiagnosticsModal(true);
               void fetchHealth(true);
             }}
-            className="flex items-center space-x-1.5 text-[11px] px-2.5 py-1 rounded-full border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200 font-medium"
-            title="Open System Configuration & Pipeline Diagnostics"
+            className="flex items-center space-x-2 text-xs px-3 py-1.5 rounded-xl border border-white/[0.08] bg-slate-900/75 hover:bg-slate-800/80 text-slate-300 hover:text-white font-medium transition-colors"
+            title="View connection status and configuration"
           >
-            <Activity className="w-3 h-3 text-cyan-400" />
-            <span className="hidden md:inline">Diagnostics</span>
+            <span
+              className={`w-2 h-2 rounded-full ${
+                serverOffline || !health
+                  ? 'bg-red-400'
+                  : isSystemHealthy
+                    ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]'
+                    : 'bg-amber-400'
+              }`}
+            />
+            <span className="hidden md:inline text-[11px]">{systemStatusLabel}</span>
           </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setShowDiagnosticsModal(true);
-              void fetchHealth(true);
-            }}
-            className={`flex items-center space-x-1.5 text-[11px] px-2.5 py-1 rounded-full border font-medium ${
-              health?.vectorStore?.connected || health?.pinecone?.connected || health?.qdrant?.connected
-                ? 'text-emerald-400 bg-emerald-500/10 border-emerald-500/25'
-                : 'text-red-300 bg-red-500/15 border-red-500/30'
-            }`}
-            title={
-              health?.vectorStore?.connected
-                ? `${health.vectorStore.label} connected (${health.vectorStore.pointsCount} vectors, ${health.vectorStore.vectorDimensions ?? 768}d) — click for diagnostics`
-                : health?.qdrant?.connected
-                  ? `Qdrant connected (${health.qdrant.pointsCount} vectors) — click for diagnostics`
-                  : health?.vectorStore?.error ||
-                    health?.pinecone?.error ||
-                    health?.qdrant?.error ||
-                    'Vector DB offline — click for diagnostics'
-            }
-          >
-            <Database className="w-3 h-3" />
-            <span>
-              {health?.vectorStore?.activeProvider === 'pinecone' && health.vectorStore.connected
-                ? 'Pinecone OK'
-                : health?.vectorStore?.activeProvider === 'qdrant' && health.vectorStore.connected
-                  ? 'Qdrant OK'
-                  : health?.qdrant?.connected
-                    ? 'Qdrant OK'
-                    : health?.pinecone?.configured || health?.vectorStore?.configuredProvider === 'pinecone'
-                      ? 'Pinecone Offline'
-                      : 'Vector Offline'}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setShowDiagnosticsModal(true);
-              void fetchHealth(true);
-            }}
-            className={`flex items-center space-x-1.5 text-[11px] px-2.5 py-1 rounded-full border font-medium ${geminiBadge.cls}`}
-            title={`${geminiBadge.title} — click for diagnostics`}
-          >
-            <span>{geminiBadge.label}</span>
-          </button>
-
-          <div className="flex items-center space-x-1.5 text-[11px] text-cyan-300 bg-cyan-500/10 px-2.5 py-1 rounded-full border border-cyan-500/20 font-medium">
-            <span className="w-1.5 h-1.5 rounded-full bg-cyan-400" />
-            <span>{indexedDocsCount} Indexed</span>
-          </div>
         </div>
       </header>
 
@@ -1126,57 +1028,53 @@ export default function App() {
                 {/* Independently Scrollable Chat Feed */}
                 <div className="flex-1 min-h-0 overflow-y-auto p-4 md:p-6 space-y-5">
                   {chatHistory.length === 0 && (
-                    <div className="max-w-3xl mx-auto my-4 rounded-2xl border border-slate-800/90 bg-gradient-to-b from-slate-900/90 to-slate-950/90 p-6 md:p-8 shadow-2xl space-y-6">
+                    <div className="max-w-3xl mx-auto my-4 rounded-2xl border border-white/[0.08] bg-slate-900/55 backdrop-blur-md p-6 md:p-8 shadow-2xl space-y-6">
                       <div className="flex items-start space-x-4">
                         <div className="w-12 h-12 rounded-2xl bg-gradient-to-tr from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/25 shrink-0">
                           <ShieldCheck className="w-6 h-6 text-white" />
                         </div>
                         <div className="space-y-1.5">
-                          <h2 className="text-lg font-bold text-white">
-                            ApexEng AI Multimodal Engineering Intelligence
+                          <h2 className="text-xl font-bold text-white tracking-tight">
+                            ApexEng AI Engineering Assistant
                           </h2>
-                          <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
-                            Upload engineering PDFs containing text, tables, circuit schematics, flowcharts, graphs, or scanned pages. Every query combines{' '}
-                            <span className="text-cyan-400 font-medium">BM25 lexical search</span>,{' '}
-                            <span className="text-cyan-400 font-medium">Qdrant vector retrieval</span>,{' '}
-                            <span className="text-blue-400 font-medium">Gemini Vision + OCR</span>, and{' '}
-                            <span className="text-blue-400 font-medium">RRF + semantic reranking</span>.
+                          <p className="text-xs sm:text-sm text-slate-300/90 leading-relaxed">
+                            Ask technical questions across your uploaded textbooks, standards, datasheets, and schematics. Get structured explanations, clearly formatted mathematical derivations, diagram analysis, and direct source citations.
                           </p>
                         </div>
                       </div>
 
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-                        <div className="p-3 rounded-xl bg-slate-900/80 border border-slate-800">
-                          <div className="font-semibold text-cyan-400 mb-0.5">Text + Visuals + OCR</div>
-                          <div className="text-[11px] text-slate-400">
-                            Extracts embedded & vector diagrams, runs OCR, and analyzes figures with Gemini Vision.
+                        <div className="p-3.5 rounded-xl bg-slate-950/55 border border-white/[0.06] hover:border-cyan-500/25 transition-colors">
+                          <div className="font-semibold text-cyan-400 mb-1">Clear Equations &amp; Theory</div>
+                          <div className="text-[11px] text-slate-400 leading-relaxed">
+                            Separates key engineering formulas and variables cleanly from conceptual explanations.
                           </div>
                         </div>
-                        <div className="p-3 rounded-xl bg-slate-900/80 border border-slate-800">
-                          <div className="font-semibold text-blue-400 mb-0.5">Exact PDF Traceability</div>
-                          <div className="text-[11px] text-slate-400">
-                            Click any Source Evidence card to open the exact PDF page with region highlights.
+                        <div className="p-3.5 rounded-xl bg-slate-950/55 border border-white/[0.06] hover:border-blue-500/25 transition-colors">
+                          <div className="font-semibold text-blue-400 mb-1">Diagrams &amp; Tables</div>
+                          <div className="text-[11px] text-slate-400 leading-relaxed">
+                            Understands figures, schematics, plots, and engineering data tables directly from pages.
                           </div>
                         </div>
-                        <div className="p-3 rounded-xl bg-slate-900/80 border border-slate-800">
-                          <div className="font-semibold text-emerald-400 mb-0.5">Full Diagnostics</div>
-                          <div className="text-[11px] text-slate-400">
-                            Verify BM25, Qdrant, Vision, OCR, RRF, and Rerank execution for every answer.
+                        <div className="p-3.5 rounded-xl bg-slate-950/55 border border-white/[0.06] hover:border-emerald-500/25 transition-colors">
+                          <div className="font-semibold text-emerald-400 mb-1">Page-Exact Citations</div>
+                          <div className="text-[11px] text-slate-400 leading-relaxed">
+                            Click any citation card to jump straight to the matching page in the built-in PDF viewer.
                           </div>
                         </div>
                       </div>
 
-                      <div className="space-y-2">
+                      <div className="space-y-2.5">
                         <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                          Suggested Engineering Queries
+                          Try Asking
                         </div>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                           {SUGGESTED_ENGINEERING_QUERIES.map((q, idx) => (
                             <button
                               key={idx}
                               type="button"
                               onClick={() => void handleRunQuery(q)}
-                              className="text-left p-3 rounded-xl bg-slate-900/70 hover:bg-slate-800/80 border border-slate-800 hover:border-cyan-500/40 text-xs text-slate-200 transition-all flex items-center justify-between gap-2 group"
+                              className="text-left p-3.5 rounded-xl bg-slate-950/60 hover:bg-slate-900/90 border border-white/[0.07] hover:border-cyan-500/40 text-xs text-slate-200 transition-all flex items-center justify-between gap-2 group shadow-sm"
                             >
                               <span>{q}</span>
                               <ChevronRight className="w-4 h-4 text-cyan-400 shrink-0 group-hover:translate-x-0.5 transition-transform" />
@@ -1196,43 +1094,52 @@ export default function App() {
                       className={`flex flex-col ${msg.type === 'user' ? 'items-end' : 'items-start'}`}
                     >
                       {msg.type === 'user' ? (
-                        <div className="bg-gradient-to-r from-cyan-600 to-blue-600 text-white px-4 py-3 rounded-2xl rounded-tr-sm max-w-2xl shadow-lg shadow-cyan-900/30 text-sm">
+                        <div className="bg-gradient-to-r from-cyan-500 to-blue-600 text-white px-4 py-3 rounded-2xl rounded-tr-sm max-w-2xl shadow-lg shadow-cyan-500/20 text-sm font-medium">
                           {msg.prompt}
                         </div>
                       ) : msg.type === 'error' ? (
-                        <div className="bg-red-950/50 border border-red-500/40 rounded-2xl rounded-tl-sm p-4 max-w-3xl w-full flex items-start space-x-3 text-xs text-red-200">
+                        <div className="bg-red-950/45 border border-red-500/35 rounded-2xl rounded-tl-sm p-4 max-w-3xl w-full flex items-start space-x-3 text-xs text-red-200">
                           <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
                           <div className="space-y-1">
-                            <div className="font-semibold text-red-300">Hybrid RAG Query Error</div>
+                            <div className="font-semibold text-red-300">Unable to Complete Request</div>
                             <p className="text-red-200/90 leading-relaxed">{msg.errorMessage}</p>
                           </div>
                         </div>
                       ) : (
-                        <div className="bg-slate-900/90 border border-slate-800/90 rounded-2xl rounded-tl-sm p-5 max-w-4xl w-full shadow-xl space-y-4">
+                        <div className="bg-slate-900/75 backdrop-blur-md border border-white/[0.08] rounded-2xl rounded-tl-sm p-5 md:p-6 max-w-4xl w-full shadow-2xl space-y-4">
                           {msg.result && (
-                            <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-800/80">
+                            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-white/[0.07]">
                               <div className="flex flex-wrap items-center gap-2">
                                 <span
-                                  className={`text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded border ${
+                                  className={`inline-flex items-center space-x-1.5 text-[11px] font-medium px-2.5 py-0.5 rounded-full border ${
                                     msg.result.retrievalMode === 'bm25_fallback'
                                       ? 'bg-amber-500/10 text-amber-300 border-amber-500/25'
-                                      : 'bg-cyan-500/10 text-cyan-400 border-cyan-500/20'
+                                      : 'bg-cyan-500/10 text-cyan-300 border-cyan-500/25'
                                   }`}
                                 >
-                                  {msg.result.retrievalMode === 'bm25_fallback'
-                                    ? 'BM25 Fallback Answer'
-                                    : 'Hybrid RAG Grounded Answer'}
+                                  <span
+                                    className={`w-1.5 h-1.5 rounded-full ${
+                                      msg.result.retrievalMode === 'bm25_fallback'
+                                        ? 'bg-amber-400'
+                                        : 'bg-cyan-400'
+                                    }`}
+                                  />
+                                  <span>
+                                    {msg.result.retrievalMode === 'bm25_fallback'
+                                      ? 'Keyword Match'
+                                      : 'Document Grounded Answer'}
+                                  </span>
                                 </span>
                                 {!msg.result.informationFound && (
-                                  <span className="text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded bg-red-500/15 text-red-300 border border-red-500/30">
-                                    Insufficient Evidence
+                                  <span className="text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-red-500/15 text-red-300 border border-red-500/30">
+                                    Limited Evidence
                                   </span>
                                 )}
                               </div>
-                              <div className="flex items-center space-x-2 text-[11px]">
-                                <span className="text-slate-400">Evidence Confidence:</span>
+                              <div className="flex items-center space-x-1.5 text-[11px]">
+                                <span className="text-slate-400">Confidence</span>
                                 <span
-                                  className={`font-mono font-semibold ${
+                                  className={`font-mono font-semibold px-2 py-0.5 rounded-md bg-slate-950/60 border border-white/[0.06] ${
                                     msg.result.confidenceScore >= 0.7
                                       ? 'text-emerald-400'
                                       : msg.result.confidenceScore >= 0.42
@@ -1262,17 +1169,17 @@ export default function App() {
                             {msg.result?.answer ? renderFormattedText(msg.result.answer) : null}
                           </div>
 
-                          {/* Dedicated Separated Key Equations & Formulas Block */}
+                          {/* Dedicated Key Equations & Formulas Block */}
                           {msg.result?.equations && msg.result.equations.length > 0 && (
-                            <div className="bg-blue-950/25 rounded-xl p-4 border border-blue-500/30 space-y-3">
+                            <div className="bg-slate-950/60 rounded-xl p-4 border border-blue-500/25 space-y-3 shadow-inner">
                               <div className="flex items-center justify-between">
                                 <div className="flex items-center space-x-2">
-                                  <SlidersHorizontal className="w-3.5 h-3.5 text-blue-400" />
-                                  <h4 className="text-[11px] font-semibold uppercase tracking-wider text-blue-300">
-                                    Key Equations &amp; Formulas (Separated from Theory)
+                                  <Sparkles className="w-3.5 h-3.5 text-blue-400" />
+                                  <h4 className="text-xs font-semibold tracking-wide text-blue-300">
+                                    Key Equations &amp; Formulas
                                   </h4>
                                 </div>
-                                <span className="text-[10px] text-slate-400">
+                                <span className="text-[11px] text-slate-400">
                                   {msg.result.equations.length} formula{msg.result.equations.length === 1 ? '' : 's'}
                                 </span>
                               </div>
@@ -1280,7 +1187,7 @@ export default function App() {
                                 {msg.result.equations.map((eq, idx) => (
                                   <div
                                     key={idx}
-                                    className="rounded-xl bg-slate-950/90 border border-slate-800 p-3 space-y-1.5"
+                                    className="rounded-xl bg-slate-900/80 border border-white/[0.06] p-3.5 space-y-1.5"
                                   >
                                     <div className="flex items-center justify-between gap-2">
                                       <span className="text-xs font-semibold text-blue-300">
@@ -1345,28 +1252,12 @@ export default function App() {
                             </div>
                           )}
 
-                          {/* Dedicated Multimodal Source Evidence Panel */}
+                          {/* Dedicated Source Evidence Panel */}
                           {msg.result?.citations && msg.result.citations.length > 0 && (
                             <SourceEvidencePanel
                               citations={msg.result.citations}
                               messageId={msg.id}
                               onInspectSource={openDocumentSource}
-                            />
-                          )}
-
-                          {/* Multimodal Pipeline Diagnostics */}
-                          {msg.diagnostics && (
-                            <DiagnosticsPanel
-                              diagnostics={msg.diagnostics}
-                              onJumpToCitation={(docId, pageNumber, bbox) =>
-                                openDocumentSource({
-                                  docId,
-                                  pageNumber,
-                                  bbox,
-                                  label: `Page ${pageNumber}`,
-                                  messageId: msg.id,
-                                })
-                              }
                             />
                           )}
 
@@ -1397,10 +1288,10 @@ export default function App() {
                       <RefreshCw className="w-4 h-4 text-cyan-400 animate-spin shrink-0" />
                       <div className="flex flex-col space-y-0.5">
                         <span className="text-xs font-medium text-white">
-                          Executing Multimodal Hybrid RAG...
+                          Searching documents & deriving answer...
                         </span>
-                        <span className="text-[10px] text-slate-400">
-                          Query Intent → BM25 + Pinecone + RRF → Fast Rerank → Grounded Synthesis
+                        <span className="text-[11px] text-slate-400">
+                          Reviewing relevant sections, equations, and page references
                         </span>
                       </div>
                     </div>
@@ -1410,14 +1301,14 @@ export default function App() {
                 </div>
 
                 {/* Fixed Bottom Query Composer */}
-                <div className="border-t border-slate-800/90 bg-slate-950/95 backdrop-blur-md p-3.5 md:p-4 space-y-2.5 shrink-0">
+                <div className="border-t border-white/[0.07] bg-slate-950/80 backdrop-blur-xl p-3.5 md:p-4 space-y-2.5 shrink-0">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center space-x-2">
-                      <span className="text-[11px] text-slate-400 font-medium">Mode:</span>
+                      <span className="text-[11px] text-slate-400 font-medium">Focus:</span>
                       <select
                         value={queryMode}
                         onChange={(e) => setQueryMode(e.target.value)}
-                        className="bg-slate-900 border border-slate-800 rounded-lg text-xs text-slate-200 px-2.5 py-1 focus:outline-none focus:border-cyan-500"
+                        className="bg-slate-900/90 border border-white/[0.09] rounded-lg text-xs text-slate-200 px-2.5 py-1.5 focus:outline-none focus:border-cyan-500 transition-colors"
                       >
                         <option value="Comprehensive Answer">Comprehensive Answer</option>
                         <option value="Diagram & Visual Analysis">Diagram & Visual Analysis</option>
@@ -1429,18 +1320,18 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => setShowSettingsModal(true)}
-                        className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] text-slate-300 flex items-center space-x-1.5 transition-colors"
-                        title="Configure BM25, Vector, RRF, and Reranker parameters"
+                        className="px-2.5 py-1.5 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-white/[0.09] text-[11px] text-slate-300 flex items-center space-x-1.5 transition-colors"
+                        title="Adjust search and response preferences"
                       >
                         <SlidersHorizontal className="w-3 h-3 text-cyan-400" />
-                        <span>Pipeline Config</span>
+                        <span>Preferences</span>
                       </button>
                     </div>
 
                     <div className="text-[11px] text-slate-400">
                       {selectedDocIds.length === 0
-                        ? `Searching all ${indexedDocsCount} indexed PDF(s)`
-                        : `Searching ${selectedDocIds.length} targeted PDF(s)`}
+                        ? `Searching ${indexedDocsCount} document${indexedDocsCount === 1 ? '' : 's'}`
+                        : `Searching ${selectedDocIds.length} selected document${selectedDocIds.length === 1 ? '' : 's'}`}
                     </div>
                   </div>
 
@@ -1455,16 +1346,16 @@ export default function App() {
                           void handleRunQuery();
                         }
                       }}
-                      placeholder="Ask about text, diagrams, figures, circuits, flowcharts, tables, or graphs..."
-                      className="flex-1 bg-slate-900 border border-slate-800 rounded-xl px-4 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500 shadow-inner"
+                      placeholder="Ask an engineering question, request equations, or explore figures..."
+                      className="flex-1 bg-slate-900/90 border border-white/[0.09] rounded-xl px-4 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500/70 focus:ring-2 focus:ring-cyan-500/15 shadow-inner transition-all"
                     />
                     <button
                       type="button"
                       onClick={() => void handleRunQuery()}
                       disabled={isQuerying || !promptInput.trim()}
-                      className="bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 disabled:opacity-50 text-white px-4 sm:px-5 py-2.5 rounded-xl font-medium text-xs sm:text-sm transition-all flex items-center space-x-2 shadow-lg shadow-cyan-600/25 shrink-0"
+                      className="bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 disabled:opacity-50 text-white px-4 sm:px-5 py-2.5 rounded-xl font-semibold text-xs sm:text-sm transition-all flex items-center space-x-2 shadow-lg shadow-cyan-500/20 shrink-0"
                     >
-                      <span className="hidden sm:inline">Run Query</span>
+                      <span className="hidden sm:inline">Ask AI</span>
                       <Send className="w-4 h-4" />
                     </button>
                   </div>

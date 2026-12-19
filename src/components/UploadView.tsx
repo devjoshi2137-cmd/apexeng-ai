@@ -99,11 +99,11 @@ export const UploadView: React.FC<UploadViewProps> = ({
     <div className="flex-1 min-h-0 overflow-y-auto p-5 md:p-8">
       <div className="max-w-3xl mx-auto space-y-6">
         <div>
-          <h2 className="text-lg font-bold text-white tracking-tight">
-            Upload & Index Engineering PDFs
+          <h2 className="text-xl font-bold text-white tracking-tight">
+            Upload Engineering Documents
           </h2>
-          <p className="text-xs text-slate-400 mt-1">
-            Non-blocking background queue: uses text-first extraction, skips rendering text-only pages, selectively runs OCR & Gemini Vision on diagrams/scanned pages, and saves resumable checkpoints.
+          <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">
+            Upload engineering textbooks, technical specifications, standards, or manuals with text, formulas, tables, and diagrams for cited question answering.
           </p>
         </div>
 
@@ -144,7 +144,7 @@ export const UploadView: React.FC<UploadViewProps> = ({
               Drag & drop engineering PDFs here, or click to browse
             </p>
             <p className="text-xs text-slate-400 mt-1">
-              Supports 800+ page engineering textbooks • Text-first fast path • Adaptive DPI visual extraction
+              Supports large technical textbooks • Preserves formulas, tables, and figures
             </p>
           </div>
 
@@ -178,25 +178,25 @@ export const UploadView: React.FC<UploadViewProps> = ({
 
           <div className="space-y-2">
             <label className="block text-xs font-medium text-slate-300">
-              Indexing Mode (All modes index text first so search is ready fast)
+              Processing Depth
             </label>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               {(
                 [
                   {
                     id: 'fast',
-                    title: 'Fast Indexing',
-                    desc: 'Text + BM25 + Pinecone vectors in seconds (auto-OCR & Vision only if PDF is scanned).',
+                    title: 'Standard (Recommended)',
+                    desc: 'Fastest indexing for text, equations, and tables. Automatically runs OCR if pages are scanned.',
                   },
                   {
                     id: 'balanced',
-                    title: 'Balanced Multimodal',
-                    desc: 'Text indexed first, then embedded images, top 40 diagrams & selective OCR.',
+                    title: 'Visual & Diagram',
+                    desc: 'Indexes full text along with key engineering figures, schematics, and charts.',
                   },
                   {
                     id: 'complete',
-                    title: 'Complete Multimodal',
-                    desc: 'Text indexed first, then full visual detection, graphs, tables, OCR & Vision.',
+                    title: 'Deep Multimodal',
+                    desc: 'Thorough analysis of all graphs, tables, technical drawings, and scanned pages.',
                   },
                 ] as const
               ).map((m) => (
@@ -264,12 +264,12 @@ export const UploadView: React.FC<UploadViewProps> = ({
               {isUploading ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Enqueuing Background Job...</span>
+                  <span>Uploading Document(s)...</span>
                 </>
               ) : (
                 <>
                   <Upload className="w-4 h-4" />
-                  <span>Upload & Queue ({selectedFiles.length})</span>
+                  <span>Upload PDF{selectedFiles.length === 1 ? '' : 's'} ({selectedFiles.length})</span>
                 </>
               )}
             </button>
@@ -280,7 +280,7 @@ export const UploadView: React.FC<UploadViewProps> = ({
           <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
             <div className="flex items-center justify-between">
               <h3 className="text-xs font-semibold uppercase tracking-wider text-cyan-400">
-                Background Indexing Jobs Started
+                Documents Added
               </h3>
               <button
                 type="button"
@@ -288,7 +288,7 @@ export const UploadView: React.FC<UploadViewProps> = ({
                 className="text-xs text-cyan-300 hover:text-cyan-200 flex items-center space-x-1 font-medium"
               >
                 <Sparkles className="w-3.5 h-3.5" />
-                <span>Go to RAG Agent</span>
+                <span>Start Asking Questions</span>
               </button>
             </div>
             <div className="space-y-2">

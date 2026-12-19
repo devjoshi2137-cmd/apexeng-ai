@@ -139,17 +139,11 @@ export const SourceEvidencePanel: React.FC<SourceEvidencePanelProps> = ({
                 <div className="min-w-0 flex-1 space-y-1.5">
                   <div className="flex flex-wrap items-center justify-between gap-1.5">
                     <span
-                      className={`inline-flex items-center space-x-1 text-[10px] font-semibold px-1.5 py-0.5 rounded border ${meta.badgeClass}`}
+                      className={`inline-flex items-center space-x-1 text-[10px] font-semibold px-2 py-0.5 rounded-md border ${meta.badgeClass}`}
                     >
                       <Icon className="w-3 h-3" />
                       <span>{meta.label}</span>
                     </span>
-
-                    {cite.relevanceScore !== undefined && (
-                      <span className="text-[10px] font-mono text-slate-400">
-                        Rel: {Number(cite.relevanceScore).toFixed(2)}
-                      </span>
-                    )}
                   </div>
 
                   <div>

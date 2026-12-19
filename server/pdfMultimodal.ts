@@ -483,3 +483,60 @@ export async function renderSinglePageThumbnailOnDemand(
     await loadingTask.destroy();
   }
 }
+
+/**
+ * On-demand single-page PNG renderer for Fast-Indexed docs when a user queries a specific Figure/Diagram/Graph.
+ */
+export async function renderSinglePageForVisionOnDemand(
+  pdfBuffer: Buffer,
+  docId: string,
+  pageNumber: number
+): Promise<Buffer | null> {
+  const pageFileName = `page-${pageNumber}.png`;
+  const cached = storage.readAssetBuffer(docId, pageFileName);
+  if (cached) return cached;
+
+  const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+  const require = createRequire(import.meta.url);
+  const pdfjsPkgDir = path.dirname(require.resolve('pdfjs-dist/package.json'));
+  const fontsUrl = pathToFileURL(path.join(pdfjsPkgDir, 'standard_fonts')).href;
+  const standardFontDataUrl = fontsUrl.endsWith('/') ? fontsUrl : `${fontsUrl}/`;
+
+  const loadingTask = pdfjs.getDocument({
+    data: new Uint8Array(pdfBuffer.buffer, pdfBuffer.byteOffset, pdfBuffer.byteLength),
+    useSystemFonts: true,
+    disableFontFace: true,
+    standardFontDataUrl,
+    verbosity: 0,
+  });
+
+  const pdfDoc = await loadingTask.promise;
+  try {
+    if (pageNumber < 1 || pageNumber > pdfDoc.numPages) return null;
+    const page = await pdfDoc.getPage(pageNumber);
+    const scale = Math.max(1.2, Math.min(2.2, config.previewRenderDpi / 72));
+    const vp = page.getViewport({ scale });
+    const canvas = createCanvas(Math.ceil(vp.width), Math.ceil(vp.height));
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    await page.render({
+      canvasContext: ctx as unknown as CanvasRenderingContext2D,
+      viewport: vp,
+      canvas: canvas as unknown as HTMLCanvasElement,
+    }).promise;
+
+    const fullBuf = createScaledThumbnail(canvas, 1200);
+    const thumbBuf = createScaledThumbnail(canvas, 340);
+    storage.saveAssetBuffer(docId, pageFileName, fullBuf);
+    storage.saveAssetBuffer(docId, `page-${pageNumber}-thumb.png`, thumbBuf);
+    canvas.width = 0;
+    canvas.height = 0;
+    page.cleanup();
+    return fullBuf;
+  } finally {
+    await pdfDoc.cleanup();
+    await loadingTask.destroy();
+  }
+}

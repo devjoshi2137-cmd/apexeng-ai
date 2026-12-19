@@ -1699,14 +1699,30 @@ export async function runHybridRAGQuery(params: {
     }
   }
 
-  // If user asked a visual question and no cropped diagram was attached, attach the page PNG for top candidates
+  // If user asked a visual question and no cropped/rendered page image exists yet (e.g. Fast Indexing mode),
+  // lazily render ONLY the top cited page on demand (~150-300ms) so Gemini Vision actually reads the diagram pixels!
   if (attachedImages.length === 0 && qu.needsVisualEvidence) {
     for (const c of selectedCandidates) {
       if (attachedImages.length >= 2) break;
       const pageKey = `${c.chunk.docId}:page-${c.chunk.pageNumber}`;
       if (seenImageKeys.has(pageKey)) continue;
       const pageFileName = `page-${c.chunk.pageNumber}.png`;
-      const buf = storage.readAssetBuffer(c.chunk.docId, pageFileName);
+      let buf = storage.readAssetBuffer(c.chunk.docId, pageFileName);
+      if (!buf && attachedImages.length === 0) {
+        const docMeta = targetDocs.find((d) => d.id === c.chunk.docId);
+        const pdfBuf = docMeta ? storage.readPdfBuffer(docMeta.storedFileName) : null;
+        if (pdfBuf) {
+          try {
+            const { renderSinglePageForVisionOnDemand } = await import('./pdfMultimodal.js');
+            buf = await renderSinglePageForVisionOnDemand(pdfBuf, c.chunk.docId, c.chunk.pageNumber);
+          } catch (lazyErr) {
+            console.warn(
+              `[RAG] Non-fatal on-demand page render failed (${c.chunk.docId} pg ${c.chunk.pageNumber}):`,
+              lazyErr
+            );
+          }
+        }
+      }
       if (buf) {
         seenImageKeys.add(pageKey);
         attachedImages.push({
@@ -1872,7 +1888,8 @@ RESPONSE CLARITY, GROUNDING & SEPARATION OF THEORY VS EQUATIONS:
   - "sourcePage": exact "Page N"
 - Extract key constants, units, assumptions, and parameters into "keyParameters".
 - Provide 2-3 useful, domain-specific "suggestedFollowUps".
-- Use clean inline LaTeX delimiters ($...$) whenever writing mathematical symbols or derivatives inside prose (e.g., $\\partial T / \\partial t$, $\\Delta T$, $R_t$).
+- Use clean inline LaTeX delimiters ($...$) whenever writing mathematical symbols or derivatives inside prose (e.g., $\\partial T / \\partial t$, $\\Delta T$, $R_t$). NEVER use raw TeX box positioning macros like \\rlap, \\llap, \\raise, \\lower, or \\kern (use standard KaTeX like \\ll, \\gg, \\approx, \\le, \\ge, \\neq, \\mathrm{Bi}, T_{\\infty}).
+- Leave "visualLimitations" empty ("") unless a requested diagram or label is genuinely blurry, cropped, missing, or illegible. Never put positive figure descriptions into "visualLimitations".
 
 STRICT GROUNDING RULES:
 1. Answer EXCLUSIVELY from retrieved EVIDENCE passages and attached images. Never fabricate facts, equations, units, figure numbers, or citations.
@@ -2284,6 +2301,36 @@ STRICT GROUNDING RULES:
     };
 
     const rawParsed = parseGeminiJsonSafely<Partial<RAGResponse>>(genRes.text);
+    const repairLatexField = (val: string | undefined): string => {
+      if (!val) return '';
+      return val
+        .replace(/\t(ext(?:bf|it|rm|tt)?|imes|heta|au|o|an|riangle)\b/g, '\\t$1')
+        .replace(/\t(ext\{)/g, '\\t$1')
+        .replace(/\f(rac|orall)\b/g, '\\f$1')
+        .replace(/\x08(eta|ar|egin|inom)\b/g, '\\b$1')
+        .replace(/\r(ho|ightarrow|lap|aise)\b/g, '\\r$1')
+        .replace(/\\?r?lap\{\\?r?aise[^\n$]*?\{\\?n?ot\}[^\n$]*?\{>\}\}/g, ' \\ll ')
+        .replace(/\\?r?lap\{\\?r?aise[^\n$]*?\{\\?n?ot\}[^\n$]*?\{<\}\}/g, ' \\gg ')
+        .replace(/(^|[\s_(,{=+\-*/])ext\{([A-Za-z0-9_.,\-\s]+)\}/g, '$1\\mathrm{$2}')
+        .replace(/([A-Za-z])_?ext(inf|infty)\b/g, '$1_{\\infty}')
+        .replace(/([A-Za-z])_?ext(min|max|in|out|amb|gas|fluid|body)\b/g, '$1_{\\mathrm{$2}}')
+        .replace(/(^|[\s_(,{=])ext([A-Z][A-Za-z0-9]*)\b/g, '$1\\mathrm{$2}');
+    };
+    if (rawParsed.answer) rawParsed.answer = repairLatexField(rawParsed.answer);
+    if (Array.isArray(rawParsed.equations)) {
+      rawParsed.equations = rawParsed.equations.map((eq) => ({
+        ...eq,
+        formula: repairLatexField(eq.formula),
+        meaning: eq.meaning ? repairLatexField(eq.meaning) : eq.meaning,
+      }));
+    }
+    if (Array.isArray(rawParsed.keyParameters)) {
+      rawParsed.keyParameters = rawParsed.keyParameters.map((kp) => ({
+        ...kp,
+        parameter: repairLatexField(kp.parameter),
+        value: repairLatexField(kp.value),
+      }));
+    }
     const chunkById = new Map(selectedCandidates.map((c) => [c.chunk.id, c]));
     const docByName = new Map(targetDocs.map((d) => [d.name, d]));
 
@@ -2388,8 +2435,14 @@ STRICT GROUNDING RULES:
             .join(', ')}. This answer uses currently available text and completed visual chunks.`
         : undefined;
 
+    const rawLimText = (rawParsed.visualLimitations || '').trim();
+    const isGenuineLimitation =
+      rawLimText.length > 0 &&
+      /(?:unable|cannot|illegible|blurry|cropped|missing|not attached|low resolution|unreadable|partially visible|not visible|insufficient visual|obscured)/i.test(
+        rawLimText
+      );
     const combinedLimitations =
-      [pendingVisualNote, rawParsed.visualLimitations].filter(Boolean).join(' ') || undefined;
+      [pendingVisualNote, isGenuineLimitation ? rawLimText : undefined].filter(Boolean).join(' ') || undefined;
 
     return {
       result: {

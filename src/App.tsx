@@ -1305,11 +1305,11 @@ export default function App() {
                           )}
 
                           {msg.result?.visualLimitations && (
-                            <div className="rounded-xl border border-amber-500/30 bg-amber-950/30 p-3 flex items-start space-x-2 text-xs text-amber-200">
-                              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                            <div className="rounded-xl border border-slate-700/80 bg-slate-900/75 p-3 flex items-start space-x-2 text-xs text-slate-300">
+                              <Eye className="w-4 h-4 text-cyan-400 shrink-0 mt-0.5" />
                               <div>
-                                <span className="font-semibold">Visual Readability Note: </span>
-                                {msg.result.visualLimitations}
+                                <span className="font-semibold text-cyan-300">Visual Analysis Note: </span>
+                                {renderInlineWithMath(msg.result.visualLimitations)}
                               </div>
                             </div>
                           )}

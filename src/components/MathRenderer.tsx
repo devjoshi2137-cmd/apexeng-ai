@@ -36,8 +36,39 @@ const UNICODE_TO_LATEX: Array<[RegExp, string]> = [
   [/⁴/g, '^4'],
 ];
 
+function repairCorruptedLatex(raw: string): string {
+  if (!raw) return raw;
+  let s = raw;
+  // Restore JSON-escaped ASCII control chars when Gemini writes single-backslash LaTeX (\t, \r, \n, \b, \f) inside JSON
+  s = s
+    .replace(/\t(ext(?:bf|it|rm|tt)?|imes|heta|au|o|an|riangle|op|ilde)\b/g, '\\t$1')
+    .replace(/\t(ext\{)/g, '\\t$1')
+    .replace(/\f(rac|orall)\b/g, '\\f$1')
+    .replace(/\x08(eta|ar|egin|inom)\b/g, '\\b$1')
+    .replace(/\r(ho|ightarrow|lap|aise)\b/g, '\\r$1')
+    .replace(/\n(abla|eq|u|ot)\b/g, '\\n$1');
+
+  // Strip / convert legacy raw TeX overlap positioning hacks like \rlap{\raise4ex\rlap{\not}{\raise-4ex{>}}}
+  s = s
+    .replace(/\\?r?lap\{?\\?r?aise[^\n$]*?\{\\?n?ot\}[^\n$]*?(?:\[?>\]?|\{>\})\}?/g, ' \\ll ')
+    .replace(/\\?r?lap\{?\\?r?aise[^\n$]*?\{\\?n?ot\}[^\n$]*?(?:\[?<\]?|\{<\})\}?/g, ' \\gg ')
+    .replace(/\\?r?lap\{([^}]*)\}/g, '$1')
+    .replace(/\\?l?lap\{([^}]*)\}/g, '$1')
+    .replace(/\\?(?:r?aise|l?ower)-?\d*(?:\.\d+)?(?:ex|pt|em|px)?/g, '')
+    .replace(/\\?(?:r?lap|l?lap|ot)\b/g, '');
+
+  // Repair orphaned "ext{...}" / "ext..." caused when "\t" was already stripped by an upstream parser
+  s = s
+    .replace(/(^|[\s_(,{=+\-*/])ext\{([A-Za-z0-9_.,\-\s]+)\}/g, '$1\\mathrm{$2}')
+    .replace(/([A-Za-z])_?ext(inf|infty)\b/g, '$1_{\\infty}')
+    .replace(/([A-Za-z])_?ext(min|max|in|out|amb|gas|fluid|body)\b/g, '$1_{\\mathrm{$2}}')
+    .replace(/(^|[\s_(,{=])ext([A-Z][A-Za-z0-9]*)\b/g, '$1\\mathrm{$2}');
+
+  return s.replace(/\s{2,}/g, ' ').trim();
+}
+
 function replaceUnicodeSymbols(input: string): string {
-  let out = input;
+  let out = repairCorruptedLatex(input);
   for (const [re, rep] of UNICODE_TO_LATEX) {
     out = out.replace(re, rep);
   }
@@ -134,13 +165,49 @@ export function normalizeEngineeringEquationToLatex(rawFormula: string): string 
   return `${s}${unitsSuffix}`.trim();
 }
 
+function formatPlainMathFallback(latex: string): string {
+  const escaped = latex
+    .replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g, '($1)/($2)')
+    .replace(/\\(?:text|mathrm|mathbf)\{([^{}]+)\}/g, '$1')
+    .replace(/\\infty\b/g, '∞')
+    .replace(/\\Delta\b/g, 'Δ')
+    .replace(/\\nabla\b/g, '∇')
+    .replace(/\\partial\b/g, '∂')
+    .replace(/\\sigma\b/g, 'σ')
+    .replace(/\\alpha\b/g, 'α')
+    .replace(/\\beta\b/g, 'β')
+    .replace(/\\tau\b/g, 'τ')
+    .replace(/\\theta\b/g, 'θ')
+    .replace(/\\rho\b/g, 'ρ')
+    .replace(/\\ll\b/g, '≪')
+    .replace(/\\gg\b/g, '≫')
+    .replace(/\\le\b/g, '≤')
+    .replace(/\\ge\b/g, '≥')
+    .replace(/\\approx\b/g, '≈')
+    .replace(/\\equiv\b/g, '≡')
+    .replace(/\\neq\b/g, '≠')
+    .replace(/\\cdot\b/g, '·')
+    .replace(/\\times\b/g, '×')
+    .replace(/\\to\b/g, '→')
+    .replace(/[{}]/g, '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+  return `<span class="font-mono text-cyan-200">${escaped}</span>`;
+}
+
 export function renderKatexHtml(latex: string, displayMode: boolean): string {
-  return katex.renderToString(latex, {
-    displayMode,
-    throwOnError: false,
-    strict: false,
-    output: 'html',
-  });
+  const clean = repairCorruptedLatex(latex);
+  try {
+    return katex.renderToString(clean, {
+      displayMode,
+      throwOnError: true,
+      strict: false,
+      output: 'html',
+    });
+  } catch {
+    return formatPlainMathFallback(clean);
+  }
 }
 
 /**

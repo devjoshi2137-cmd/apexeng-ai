@@ -615,6 +615,11 @@ export async function processAndIndexDocument(
       storage.saveCheckpoint(docId, cp);
     }
 
+    // Release raw extracted page structures immediately in Fast mode to keep RAM low on huge PDFs
+    if (!shouldRunVisualPhase()) {
+      extractedPages = null;
+    }
+
     metrics.chunksGenerated = storage.getChunks([docId]).length;
 
     // A3. Immediate BM25 Text Indexing (works even without GEMINI_API_KEY!)
@@ -750,43 +755,13 @@ export async function processAndIndexDocument(
       return readyDoc!;
     }
 
-    // Select priority text chunks for dense vectors:
-    // - Always keep all chunks on small/medium PDFs (<= 180 body chunks)
-    // - On giant textbooks (> 180 body chunks) in Fast Indexing mode, sample 180 evenly distributed chunks across ALL chapters
-    //   so 1 book uses <20% of Gemini's 1,000/day Free Tier quota while giving full-book Pinecone + 100% BM25 Hybrid search!
-    const sortedPriorityChunks = (
-      textChunks.length > 40
-        ? textChunks.filter((c) => c.chunkRole !== 'toc' && c.chunkRole !== 'index')
-        : textChunks
-    )
-      .slice()
-      .sort((a, b) => {
-        const rank = (role?: string) => (role === 'body' || !role ? 0 : role === 'front_matter' ? 1 : 2);
-        return rank(a.chunkRole) - rank(b.chunkRole);
-      });
-
-    const FAST_TEXTBOOK_VECTOR_BUDGET = 180;
-    let denseTextTargetChunks = sortedPriorityChunks;
-    if (pCfg.processingMode === 'fast' && sortedPriorityChunks.length > FAST_TEXTBOOK_VECTOR_BUDGET) {
-      const selected: DocumentChunk[] = [];
-      const selectedIds = new Set<string>();
-      const frontCount = Math.min(30, sortedPriorityChunks.length);
-      for (let i = 0; i < frontCount; i++) {
-        selected.push(sortedPriorityChunks[i]);
-        selectedIds.add(sortedPriorityChunks[i].id);
-      }
-      const remainingPool = sortedPriorityChunks.slice(frontCount);
-      const remainingNeed = FAST_TEXTBOOK_VECTOR_BUDGET - selected.length;
-      const step = remainingPool.length / Math.max(1, remainingNeed);
-      for (let k = 0; k < remainingNeed && Math.floor(k * step) < remainingPool.length; k++) {
-        const cand = remainingPool[Math.floor(k * step)];
-        if (!selectedIds.has(cand.id)) {
-          selected.push(cand);
-          selectedIds.add(cand.id);
-        }
-      }
-      denseTextTargetChunks = selected;
-    }
+    // Embed 100% of the ENTIRE PDF's extracted chunks (no 180-chunk cap!):
+    // Prioritize technical `body` sections first so Chapters stream into Pinecone immediately, followed by `front_matter`, `toc`, and `index`.
+    const denseTextTargetChunks = textChunks.slice().sort((a, b) => {
+      const rank = (role?: string) =>
+        role === 'body' || !role ? 0 : role === 'front_matter' ? 1 : role === 'toc' ? 2 : 3;
+      return rank(a.chunkRole) - rank(b.chunkRole) || a.chunkIndex - b.chunkIndex;
+    });
 
     // Check if target text chunks already have valid exact-dimension cached embeddings
     const cachedTextCount = denseTextTargetChunks.filter(
@@ -929,7 +904,14 @@ export async function processAndIndexDocument(
             embedDimUsed = infRes.dimensions;
           };
 
-          if (!config.geminiApiKey && activeVectorProvider === 'pinecone') {
+          const usePineconeInferenceDirectly =
+            activeVectorProvider === 'pinecone' &&
+            (!config.geminiApiKey ||
+              (upsertedList.length === 0 &&
+                chunksRemainingForVector.length > 45 &&
+                process.env.FORCE_GEMINI_LARGE_EMBEDDINGS !== 'true'));
+
+          if (usePineconeInferenceDirectly) {
             await streamViaPineconeInference();
           } else {
             const embedRes = await generateDocumentEmbeddings(

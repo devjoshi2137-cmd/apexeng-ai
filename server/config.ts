@@ -149,7 +149,7 @@ function buildConfigSnapshot() {
     enableReranker: parseBoolEnv('ENABLE_RERANKER', true),
 
     // Upload & Embedding Batch Controls (Token-budgeted + adaptive TPM pacing)
-    maxFileSizeBytes: parseIntEnv('MAX_FILE_SIZE_MB', 100) * 1024 * 1024,
+    maxFileSizeBytes: parseIntEnv('MAX_FILE_SIZE_MB', 250) * 1024 * 1024,
     embeddingBatchSize: parseIntEnv('EMBEDDING_BATCH_SIZE', 24),
     embeddingConcurrency: Math.max(1, Math.min(4, parseIntEnv('EMBEDDING_CONCURRENCY', 2))),
     embeddingDelayMs: parseIntEnv('EMBEDDING_DELAY_MS', 0),

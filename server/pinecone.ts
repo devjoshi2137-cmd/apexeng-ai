@@ -29,7 +29,7 @@ export interface PineconeStatus {
 }
 
 const MAX_METADATA_TEXT_BYTES = 28_000;
-const DEFAULT_UPSERT_BATCH_SIZE = 96;
+const DEFAULT_UPSERT_BATCH_SIZE = 48;
 const MIN_UPSERT_BATCH_SIZE = 16;
 export const PINECONE_INFERENCE_EMBED_MODEL = 'llama-text-embed-v2';
 
@@ -676,58 +676,90 @@ class PineconeVectorStore {
     const expectedDim = config.geminiEmbeddingDim;
     const chunkIds = options?.chunkIds || texts.map((_, i) => String(i));
     const vectors: number[][] = new Array(texts.length);
-    const BATCH = 24;
 
-    for (let start = 0; start < texts.length; start += BATCH) {
-      if (options?.shouldCancel?.()) {
-        throw new Error('JOB_CANCELLED');
+    // Pack batches safely (up to 48 inputs and ~120k chars per call; Pinecone max is 96 inputs)
+    const batches: number[][] = [];
+    let currentBatch: number[] = [];
+    let currentChars = 0;
+    const MAX_BATCH_INPUTS = 48;
+    const MAX_BATCH_CHARS = 120_000;
+    const preparedTexts = texts.map((t) => {
+      const cleaned = (t || '').replace(/\s+/g, ' ').trim();
+      return cleaned.length > 6000 ? cleaned.slice(0, 6000) : cleaned || ' ';
+    });
+
+    for (let i = 0; i < preparedTexts.length; i++) {
+      const len = preparedTexts[i].length;
+      if (
+        currentBatch.length > 0 &&
+        (currentBatch.length >= MAX_BATCH_INPUTS || currentChars + len > MAX_BATCH_CHARS)
+      ) {
+        batches.push(currentBatch);
+        currentBatch = [];
+        currentChars = 0;
       }
-      const end = Math.min(texts.length, start + BATCH);
-      const batchTexts = texts.slice(start, end).map((t) => {
-        const cleaned = (t || '').replace(/\s+/g, ' ').trim();
-        return cleaned.length > 6000 ? cleaned.slice(0, 6000) : cleaned || ' ';
-      });
-
-      const resp = await withPineconeRetry(`inference.embed(${batchTexts.length})`, () =>
-        withTimeout(
-          pc.inference.embed({
-            model: PINECONE_INFERENCE_EMBED_MODEL,
-            inputs: batchTexts,
-            parameters: {
-              inputType: 'passage',
-              truncate: 'END',
-              dimension: expectedDim as unknown as string,
-            },
-          }),
-          15_000,
-          'Pinecone inference.embed'
-        )
-      );
-
-      if (!Array.isArray(resp.data) || resp.data.length !== batchTexts.length) {
-        throw new Error(
-          `Pinecone Inference returned ${resp.data?.length ?? 0} vectors for ${batchTexts.length} inputs.`
-        );
-      }
-
-      const entries: Array<{ chunkId: string; vector: number[] }> = [];
-      for (let i = 0; i < resp.data.length; i++) {
-        const emb = resp.data[i];
-        const vec = emb && emb.vectorType === 'dense' && Array.isArray(emb.values) ? emb.values : [];
-        if (vec.length !== expectedDim) {
-          throw new Error(
-            `Pinecone Inference (${PINECONE_INFERENCE_EMBED_MODEL}) returned ${vec.length}d instead of expected ${expectedDim}d.`
-          );
-        }
-        vectors[start + i] = vec;
-        entries.push({ chunkId: chunkIds[start + i], vector: vec });
-      }
-
-      if (options?.onBatchCompleted) {
-        await options.onBatchCompleted(entries);
-      }
+      currentBatch.push(i);
+      currentChars += len;
+    }
+    if (currentBatch.length > 0) {
+      batches.push(currentBatch);
     }
 
+    let cursor = 0;
+    const CONCURRENCY = Math.min(2, Math.max(1, batches.length));
+
+    const worker = async () => {
+      while (cursor < batches.length) {
+        if (options?.shouldCancel?.()) {
+          throw new Error('JOB_CANCELLED');
+        }
+        const batchIdx = cursor++;
+        const idxs = batches[batchIdx];
+        const batchTexts = idxs.map((idx) => preparedTexts[idx]);
+
+        const resp = await withPineconeRetry(`inference.embed(${batchTexts.length})`, () =>
+          withTimeout(
+            pc.inference.embed({
+              model: PINECONE_INFERENCE_EMBED_MODEL,
+              inputs: batchTexts,
+              parameters: {
+                inputType: 'passage',
+                truncate: 'END',
+                dimension: expectedDim as unknown as string,
+              },
+            }),
+            20_000,
+            'Pinecone inference.embed'
+          )
+        );
+
+        if (!Array.isArray(resp.data) || resp.data.length !== batchTexts.length) {
+          throw new Error(
+            `Pinecone Inference returned ${resp.data?.length ?? 0} vectors for ${batchTexts.length} inputs.`
+          );
+        }
+
+        const entries: Array<{ chunkId: string; vector: number[] }> = [];
+        for (let i = 0; i < resp.data.length; i++) {
+          const emb = resp.data[i];
+          const vec = emb && emb.vectorType === 'dense' && Array.isArray(emb.values) ? emb.values : [];
+          if (vec.length !== expectedDim) {
+            throw new Error(
+              `Pinecone Inference (${PINECONE_INFERENCE_EMBED_MODEL}) returned ${vec.length}d instead of expected ${expectedDim}d.`
+            );
+          }
+          const globalIdx = idxs[i];
+          vectors[globalIdx] = vec;
+          entries.push({ chunkId: chunkIds[globalIdx], vector: vec });
+        }
+
+        if (options?.onBatchCompleted) {
+          await options.onBatchCompleted(entries);
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: CONCURRENCY }, () => worker()));
     return { vectors, model: PINECONE_INFERENCE_EMBED_MODEL, dimensions: expectedDim };
   }
 

@@ -450,8 +450,11 @@ export async function extractPdfText(
   const standardFontDataUrl = fontsUrl.endsWith('/') ? fontsUrl : `${fontsUrl}/`;
 
   const loadingTask = pdfjs.getDocument({
-    data: new Uint8Array(pdfBuffer),
+    data: new Uint8Array(pdfBuffer.buffer, pdfBuffer.byteOffset, pdfBuffer.byteLength),
     useSystemFonts: true,
+    disableFontFace: true,
+    isOffscreenCanvasSupported: false,
+    disableAutoFetch: true,
     standardFontDataUrl,
     verbosity: 0,
   });
@@ -488,7 +491,9 @@ export async function extractPdfText(
       try {
         const page = await pdfDoc.getPage(pageNum);
         const viewport = page.getViewport({ scale: 1 });
-        const textContent = await page.getTextContent();
+        const textContent = await page.getTextContent(
+          enableVisualDetection ? undefined : ({ includeMarkedContent: false } as never)
+        );
         const { text, lines, captions } = reconstructPageTextAndBlocks(
           textContent.items as TextItemLike[],
           viewport.width,
@@ -560,7 +565,9 @@ export async function extractPdfText(
           }
         }
 
-        const vectorClusters = clusterVectorPrimitives(vectorPrimitives, viewport.width, viewport.height);
+        const vectorClusters = enableVisualDetection
+          ? clusterVectorPrimitives(vectorPrimitives, viewport.width, viewport.height)
+          : [];
         const combinedDetected: DetectedRawBox[] = [...embeddedBoxes];
         for (const vc of vectorClusters) {
           if (!combinedDetected.some((eb) => boxesOverlapOrClose(eb, vc, 4))) {
@@ -624,8 +631,8 @@ export async function extractPdfText(
       completedPages += 1;
     };
 
-    const BATCH = options?.skipOperatorScan ? 8 : 3;
-    const progressStep = Math.min(10, Math.max(4, Math.ceil(pageCount / 40)));
+    const BATCH = options?.skipOperatorScan ? 16 : 3;
+    const progressStep = Math.min(16, Math.max(4, Math.ceil(pageCount / 40)));
     let lastReportedCompleted = 0;
     for (let start = 1; start <= pageCount; start += BATCH) {
       if (options?.shouldCancel?.()) {
@@ -685,8 +692,11 @@ export async function detectVisualPagesFromPdf(
   const standardFontDataUrl = fontsUrl.endsWith('/') ? fontsUrl : `${fontsUrl}/`;
 
   const loadingTask = pdfjs.getDocument({
-    data: new Uint8Array(pdfBuffer),
+    data: new Uint8Array(pdfBuffer.buffer, pdfBuffer.byteOffset, pdfBuffer.byteLength),
     useSystemFonts: true,
+    disableFontFace: true,
+    isOffscreenCanvasSupported: false,
+    disableAutoFetch: true,
     standardFontDataUrl,
     verbosity: 0,
   });

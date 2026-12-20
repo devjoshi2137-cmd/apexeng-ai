@@ -425,7 +425,48 @@ function parseGeminiJsonSafely<T>(rawText: string): T {
     const firstBrace = stripped.indexOf('{');
     const lastBrace = stripped.lastIndexOf('}');
     if (firstBrace !== -1 && lastBrace > firstBrace) {
-      return JSON.parse(stripped.slice(firstBrace, lastBrace + 1)) as T;
+      try {
+        return JSON.parse(stripped.slice(firstBrace, lastBrace + 1)) as T;
+      } catch {
+        // Attempt clean closure of truncated JSON (e.g., if maxOutputTokens cut off inside a trailing field)
+      }
+    }
+    if (firstBrace !== -1) {
+      const candidate = stripped.slice(firstBrace).replace(/\\+$/, '');
+      const stack: string[] = [];
+      let inStr = false;
+      let escaped = false;
+      for (let i = 0; i < candidate.length; i++) {
+        const ch = candidate[i];
+        if (inStr) {
+          if (escaped) {
+            escaped = false;
+          } else if (ch === '\\') {
+            escaped = true;
+          } else if (ch === '"') {
+            inStr = false;
+          }
+          continue;
+        }
+        if (ch === '"') {
+          inStr = true;
+        } else if (ch === '{') {
+          stack.push('}');
+        } else if (ch === '[') {
+          stack.push(']');
+        } else if ((ch === '}' || ch === ']') && stack.length > 0 && stack[stack.length - 1] === ch) {
+          stack.pop();
+        }
+      }
+      let repaired = candidate;
+      if (inStr) repaired += '"';
+      repaired = repaired.replace(/,\s*$/, '');
+      repaired += stack.reverse().join('');
+      try {
+        return JSON.parse(repaired) as T;
+      } catch {
+        // fall through
+      }
     }
     throw new Error('Model response did not contain valid JSON.');
   }
@@ -1914,7 +1955,7 @@ RESPONSE CLARITY, GROUNDING & SEPARATION OF THEORY VS EQUATIONS:
 STRICT GROUNDING RULES:
 1. Answer EXCLUSIVELY from retrieved EVIDENCE passages and attached images. Never fabricate facts, equations, units, figure numbers, or citations.
 2. If the evidence does NOT contain sufficient technical information to answer the question, state verbatim: "The uploaded documents do not contain sufficient evidence to answer this question.", set "informationFound": false, and keep "confidenceScore" <= 0.25.
-3. Every citation MUST use a real DOC_ID, DOCUMENT, PAGE_NUMBER, SECTION_TITLE, and CHUNK_ID from the provided EVIDENCE. When an answer draws from multiple schematic blocks or quadrants, include a citation entry for EACH relevant schematic block/quadrant EVIDENCE passage used.`;
+3. Every citation MUST use a real DOC_ID, DOCUMENT, PAGE_NUMBER, SECTION_TITLE, and CHUNK_ID from the provided EVIDENCE (keep citation "excerpt" concise, <= 120 characters). When an answer draws from multiple schematic blocks or quadrants, include a citation entry for EACH relevant schematic block/quadrant EVIDENCE passage used.`;
 
   const promptParts: Array<Record<string, unknown>> = [];
   for (const img of attachedImages) {
@@ -2244,7 +2285,7 @@ STRICT GROUNDING RULES:
       {
         systemInstruction,
         temperature: 0.1,
-        maxOutputTokens: 2048,
+        maxOutputTokens: 4096,
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,

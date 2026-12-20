@@ -152,8 +152,17 @@ STRICT INSTRUCTIONS:
 6. Strictly describe ONLY what is visibly inside THIS exact crop/tile: state exact background and trace colors visible in the pixels (e.g. white background — NEVER hallucinate a dark background) and NEVER cite headers or parts from adjacent panels outside this tile.
 7. Verify UART/serial crossover labels and pin numbers literally from the wire labels in this crop (e.g. check whether IC1 TXD connects through a series resistor to RX-I or TX-O rather than assuming same-name pins).`;
 
+  const isPrecisionSchematic =
+    Boolean(region.figureNumber && /quadrant|full sheet|schematic/i.test(region.figureNumber)) ||
+    /schematic|circuit|diagram|pcb|pid/i.test(docName);
+
   const candidates = Array.from(
     new Set([
+      ...(isPrecisionSchematic
+        ? [
+            config.geminiFallbackModels.find((m) => /^gemini-2\.5-flash$/i.test(m)) || 'gemini-2.5-flash',
+          ]
+        : []),
       config.geminiVisionModel,
       ...config.geminiFallbackModels.filter((m) => m !== config.geminiVisionModel),
       'gemini-3.5-flash-lite',

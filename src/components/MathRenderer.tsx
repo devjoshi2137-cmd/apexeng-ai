@@ -59,7 +59,7 @@ function repairCorruptedLatex(raw: string): string {
 
   // Repair orphaned "ext{...}" / "ext..." caused when "\t" was already stripped by an upstream parser
   s = s
-    .replace(/(^|[\s_(,{=+\-*/])ext\{([A-Za-z0-9_.,\-\s]+)\}/g, '$1\\mathrm{$2}')
+    .replace(/(^|[\s\d_(,{=+\-*/])ext\{([A-Za-z0-9_.,\-\s]+)\}/g, '$1\\mathrm{$2}')
     .replace(/([A-Za-z])_?ext(inf|infty)\b/g, '$1_{\\infty}')
     .replace(/([A-Za-z])_?ext(min|max|in|out|amb|gas|fluid|body)\b/g, '$1_{\\mathrm{$2}}')
     .replace(/(^|[\s_(,{=])ext([A-Z][A-Za-z0-9]*)\b/g, '$1\\mathrm{$2}');
@@ -193,7 +193,7 @@ function formatPlainMathFallback(latex: string): string {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;');
-  return `<span class="font-mono text-cyan-200">${escaped}</span>`;
+  return `<span class="font-mono text-amber-200">${escaped}</span>`;
 }
 
 export function renderKatexHtml(latex: string, displayMode: boolean): string {

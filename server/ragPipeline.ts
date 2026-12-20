@@ -1687,7 +1687,7 @@ export async function runHybridRAGQuery(params: {
   const seenImageKeys = new Set<string>();
 
   for (const c of selectedCandidates) {
-    if (attachedImages.length >= 2) break;
+    if (attachedImages.length >= 4) break;
     if (c.chunk.imageId) {
       const asset = storage.getVisualAssetById(c.chunk.imageId);
       if (asset && !seenImageKeys.has(asset.id)) {
@@ -1708,11 +1708,11 @@ export async function runHybridRAGQuery(params: {
     }
   }
 
-  // If user asked a visual/schematic question and no cropped/rendered page image exists yet (e.g. Fast Indexing mode),
-  // lazily render ONLY the top cited page (or load standalone schematic image) on demand so Gemini Vision reads the pixels!
-  if (attachedImages.length < 2 && (qu.needsVisualEvidence || hasImageTargetDoc)) {
+  // If user asked a visual/schematic question and fewer than 3 images are attached,
+  // lazily render/attach the top cited page or standalone overview schematic so Gemini Vision sees both global wiring & zoomed tiles!
+  if (attachedImages.length < 3 && (qu.needsVisualEvidence || hasImageTargetDoc)) {
     for (const c of selectedCandidates) {
-      if (attachedImages.length >= 3) break;
+      if (attachedImages.length >= 4) break;
       const pageKey = `${c.chunk.docId}:page-${c.chunk.pageNumber}`;
       if (seenImageKeys.has(pageKey)) continue;
       const pageFileName = `page-${c.chunk.pageNumber}.png`;
@@ -1899,7 +1899,7 @@ RESPONSE CLARITY, GROUNDING & SEPARATION OF THEORY VS EQUATIONS:
 
   ### Detailed Concepts & Key Principles
   - Clear, distinct bullet points expanding definitions, boundary conditions, assumptions, physical behavior, and engineering implications found in the PDF evidence without repeating identical sentences.
-  - For schematic diagrams, circuits, P&IDs, and flow diagrams: explicitly detail the visible components/designators, pin/port/pipe connections, junctions, switches/valves, signal or flow paths, and electrical or process ratings directly observed in the schematic evidence.
+  - For schematic diagrams, circuits, P&IDs, and flow diagrams: explicitly detail the visible components/designators, pin/port/pipe connections, junctions, switches/valves, signal or flow paths, and electrical or process ratings directly observed in the schematic evidence. When tracing dense or crossing-line schematics, distinguish connected T-junctions/dots from non-connected crossovers, follow net/bus labels across quadrants, and trace every intermediate node or component in sequence.
   - Clearly label any brief bridging clarification that goes beyond verbatim evidence as "(General context)".
 - Put ALL relevant mathematical formulas/equations in the dedicated structured "equations" array (separate from theory prose! If no equation exists in evidence for a conceptual query, return "equations": []):
   - "name": concise equation name or number (e.g., "Fourier's Law of Heat Conduction (1.8)")

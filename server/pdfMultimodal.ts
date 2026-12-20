@@ -141,6 +141,83 @@ function cropCanvasRegion(
   return { buffer, thumbBuffer, width, height };
 }
 
+const QUADRANT_TILES: Array<{
+  idSuffix: string;
+  label: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}> = [
+  { idSuffix: 'q1-tl', label: 'Quadrant 1 (Top-Left)', x: 0, y: 0, width: 0.57, height: 0.57 },
+  { idSuffix: 'q2-tr', label: 'Quadrant 2 (Top-Right)', x: 0.43, y: 0, width: 0.57, height: 0.57 },
+  { idSuffix: 'q3-bl', label: 'Quadrant 3 (Bottom-Left)', x: 0, y: 0.43, width: 0.57, height: 0.57 },
+  { idSuffix: 'q4-br', label: 'Quadrant 4 (Bottom-Right)', x: 0.43, y: 0.43, width: 0.57, height: 0.57 },
+];
+
+function sliceCanvasIntoOverlappingQuadrants(params: {
+  sourceCanvas: Canvas;
+  docId: string;
+  docName: string;
+  pageNumber: number;
+  pageWidth: number;
+  pageHeight: number;
+  associatedText: string;
+  maxTileDim?: number;
+  seenHashes?: Set<string>;
+}): ExtractedVisualRegion[] {
+  const {
+    sourceCanvas,
+    docId,
+    docName,
+    pageNumber,
+    pageWidth,
+    pageHeight,
+    associatedText,
+    maxTileDim = 1800,
+    seenHashes,
+  } = params;
+
+  const tiles: ExtractedVisualRegion[] = [];
+  for (const q of QUADRANT_TILES) {
+    const bbox: NormalizedBoundingBox = {
+      x: q.x,
+      y: q.y,
+      width: q.width,
+      height: q.height,
+      pageWidth,
+      pageHeight,
+    };
+    const cropped = cropCanvasRegion(sourceCanvas, bbox, maxTileDim);
+    const sha256 = crypto.createHash('sha256').update(cropped.buffer).digest('hex');
+    if (seenHashes?.has(sha256)) continue;
+    seenHashes?.add(sha256);
+
+    const fileName = `page-${pageNumber}-${q.idSuffix}.png`;
+    const thumbFileName = `page-${pageNumber}-${q.idSuffix}-thumb.png`;
+    storage.saveAssetBuffer(docId, fileName, cropped.buffer);
+    storage.saveAssetBuffer(docId, thumbFileName, cropped.thumbBuffer);
+
+    tiles.push({
+      id: `${docId}-p${pageNumber}-${q.idSuffix}`,
+      pageNumber,
+      sourceKind: 'embedded_image',
+      bbox,
+      imageWidth: cropped.width,
+      imageHeight: cropped.height,
+      sha256,
+      fileName,
+      thumbFileName,
+      figureNumber: q.label,
+      figureTitle: `${docName} — ${q.label}`,
+      associatedText: `${associatedText} [Zoomed ${q.label}]`,
+      needsOcr: true,
+      needsVision: true,
+    });
+  }
+  return tiles;
+}
+
 function findNearestCaption(
   bbox: NormalizedBoundingBox,
   pageInfo: ExtractedPage
@@ -295,8 +372,9 @@ export async function extractMultimodalPageAssets(
       const useHighRes =
         cls.classification === 'scanned_page' ||
         cls.classification === 'mixed_visual' ||
+        cls.classification === 'engineering_diagram' ||
         cls.vectorClusterCount >= 2;
-      const dpi = useHighRes ? highResDpi : previewDpi;
+      const dpi = useHighRes ? Math.max(highResDpi, cls.vectorClusterCount >= 10 ? 220 : highResDpi) : previewDpi;
       const scale = Math.max(1.0, Math.min(3.5, dpi / 72));
 
       const page = await pdfDoc.getPage(pageNum);
@@ -314,7 +392,11 @@ export async function extractMultimodalPageAssets(
         canvas: rawCanvas as unknown as HTMLCanvasElement,
       }).promise;
 
-      const pageCanvas = resizeCanvasIfNeeded(rawCanvas, maxDim);
+      const effectiveMaxDim =
+        cls.vectorClusterCount >= 10 || cls.classification === 'engineering_diagram'
+          ? Math.max(maxDim, 2400)
+          : maxDim;
+      const pageCanvas = resizeCanvasIfNeeded(rawCanvas, effectiveMaxDim);
       const pageImageBuffer = pageCanvas.toBuffer('image/png');
       const pageThumbBuffer = createScaledThumbnail(pageCanvas, 340);
 
@@ -364,6 +446,25 @@ export async function extractMultimodalPageAssets(
             needsOcr: cls.needsOcr,
             needsVision: cls.needsVision,
           });
+        }
+        // For dense schematic/vector sheets on compact PDFs, also extract zoomed 2x2 overlapping quadrant tiles
+        if (
+          extractedPages.length <= 20 &&
+          (cls.vectorClusterCount >= 10 || cls.classification === 'engineering_diagram') &&
+          Math.max(pageCanvas.width, pageCanvas.height) >= 1200
+        ) {
+          const denseTiles = sliceCanvasIntoOverlappingQuadrants({
+            sourceCanvas: pageCanvas,
+            docId,
+            docName: pageMeta.captions[0]?.title || `PDF Page ${pageNum}`,
+            pageNumber: pageNum,
+            pageWidth: baseVp.width,
+            pageHeight: baseVp.height,
+            associatedText: pageMeta.text.slice(0, 1000),
+            maxTileDim: 1800,
+            seenHashes,
+          });
+          visualRegions.push(...denseTiles);
         }
       } else {
         let regionIdx = 0;
@@ -495,6 +596,7 @@ export async function extractStandaloneImageAsset(
   maxDimension = config.maxImageDimension
 ): Promise<{
   region: ExtractedVisualRegion;
+  regions: ExtractedVisualRegion[];
   width: number;
   height: number;
 }> {
@@ -508,9 +610,10 @@ export async function extractStandaloneImageAsset(
   rawCtx.fillRect(0, 0, srcW, srcH);
   rawCtx.drawImage(img, 0, 0, srcW, srcH);
 
-  const scaled = resizeCanvasIfNeeded(rawCanvas, Math.max(1200, maxDimension));
-  const pngBuffer = scaled.toBuffer('image/png');
-  const thumbBuffer = createScaledThumbnail(scaled, 340);
+  // Preserve up to 2400px for crisp full-sheet schematics
+  const overviewCanvas = resizeCanvasIfNeeded(rawCanvas, Math.max(2200, maxDimension));
+  const pngBuffer = overviewCanvas.toBuffer('image/png');
+  const thumbBuffer = createScaledThumbnail(overviewCanvas, 340);
 
   const regionFile = 'page-1-region-1.png';
   const pageFile = 'page-1.png';
@@ -521,12 +624,61 @@ export async function extractStandaloneImageAsset(
   storage.saveAssetBuffer(docId, thumbFile, thumbBuffer);
 
   const sha256 = crypto.createHash('sha256').update(pngBuffer).digest('hex');
-  const outW = scaled.width;
-  const outH = scaled.height;
+  const outW = overviewCanvas.width;
+  const outH = overviewCanvas.height;
 
-  if (scaled !== rawCanvas) {
-    scaled.width = 0;
-    scaled.height = 0;
+  const overviewRegion: ExtractedVisualRegion = {
+    id: `${docId}-p1-schematic`,
+    pageNumber: 1,
+    sourceKind: 'embedded_image',
+    bbox: {
+      x: 0,
+      y: 0,
+      width: 1,
+      height: 1,
+      pageWidth: outW,
+      pageHeight: outH,
+    },
+    imageWidth: outW,
+    imageHeight: outH,
+    sha256,
+    fileName: regionFile,
+    thumbFileName: thumbFile,
+    figureNumber: 'Full Sheet Overview',
+    figureTitle: docName,
+    associatedText: `Full-sheet engineering schematic diagram uploaded as "${docName}".`,
+    needsOcr: true,
+    needsVision: true,
+    imageBuffer: pngBuffer,
+  };
+
+  const regions: ExtractedVisualRegion[] = [overviewRegion];
+
+  // For dense / large ("traffic-like") schematic sheets, also generate 4 overlapping zoomed quadrant tiles at up to 1800px each
+  if (Math.max(srcW, srcH) >= 1200 || srcW * srcH >= 750_000) {
+    const tileSourceCanvas = resizeCanvasIfNeeded(rawCanvas, 3200);
+    const tileHashes = new Set<string>([sha256]);
+    const quadrantTiles = sliceCanvasIntoOverlappingQuadrants({
+      sourceCanvas: tileSourceCanvas,
+      docId,
+      docName,
+      pageNumber: 1,
+      pageWidth: outW,
+      pageHeight: outH,
+      associatedText: `Engineering schematic "${docName}"`,
+      maxTileDim: 1800,
+      seenHashes: tileHashes,
+    });
+    regions.push(...quadrantTiles);
+    if (tileSourceCanvas !== rawCanvas && tileSourceCanvas !== overviewCanvas) {
+      tileSourceCanvas.width = 0;
+      tileSourceCanvas.height = 0;
+    }
+  }
+
+  if (overviewCanvas !== rawCanvas) {
+    overviewCanvas.width = 0;
+    overviewCanvas.height = 0;
   }
   rawCanvas.width = 0;
   rawCanvas.height = 0;
@@ -534,29 +686,8 @@ export async function extractStandaloneImageAsset(
   return {
     width: outW,
     height: outH,
-    region: {
-      id: `${docId}-p1-schematic`,
-      pageNumber: 1,
-      sourceKind: 'embedded_image',
-      bbox: {
-        x: 0,
-        y: 0,
-        width: 1,
-        height: 1,
-        pageWidth: outW,
-        pageHeight: outH,
-      },
-      imageWidth: outW,
-      imageHeight: outH,
-      sha256,
-      fileName: regionFile,
-      thumbFileName: thumbFile,
-      figureTitle: docName,
-      associatedText: `Standalone engineering schematic / technical diagram uploaded as "${docName}".`,
-      needsOcr: true,
-      needsVision: true,
-      imageBuffer: pngBuffer,
-    },
+    region: overviewRegion,
+    regions,
   };
 }
 
@@ -590,7 +721,7 @@ export async function renderSinglePageForVisionOnDemand(
   try {
     if (pageNumber < 1 || pageNumber > pdfDoc.numPages) return null;
     const page = await pdfDoc.getPage(pageNumber);
-    const scale = Math.max(1.4, Math.min(2.4, config.highResRenderDpi / 72));
+    const scale = Math.max(1.5, Math.min(2.6, config.highResRenderDpi / 72));
     const vp = page.getViewport({ scale });
     const canvas = createCanvas(Math.ceil(vp.width), Math.ceil(vp.height));
     const ctx = canvas.getContext('2d');
@@ -603,7 +734,7 @@ export async function renderSinglePageForVisionOnDemand(
       canvas: canvas as unknown as HTMLCanvasElement,
     }).promise;
 
-    const fullBuf = createScaledThumbnail(canvas, 1600);
+    const fullBuf = createScaledThumbnail(canvas, 2200);
     const thumbBuf = createScaledThumbnail(canvas, 340);
     storage.saveAssetBuffer(docId, pageFileName, fullBuf);
     storage.saveAssetBuffer(docId, `page-${pageNumber}-thumb.png`, thumbBuf);

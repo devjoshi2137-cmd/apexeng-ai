@@ -148,7 +148,9 @@ STRICT INSTRUCTIONS:
 2. NEVER invent unreadable labels, component names, figure numbers, or numerical values.
 3. If any text, axis ticks, or labels in the image are blurry, small, or ambiguous, explicitly note that in "uncertaintyNotes".
 4. Identify diagram type (e.g., Electrical Circuit Schematic, Traffic Signal / Interlock Schematic, P&ID Process Flow Diagram, Piping & Instrumentation Diagram, PLC / Control Logic Schematic, Hydraulic/Pneumatic Schematic, Substation One-Line Diagram, Engineering Flowchart, Block Diagram, Technical Drawing).
-5. For dense or crossing-line schematics ("traffic-like" wiring/pipes): carefully distinguish connected T-junctions/junction dots from non-connected crossovers/bridges, extract ALL readable component designators (R1, C2, U1, Q1, K1, TR-1, V-101, P-1, HX-1, relays, contacts, switches, sensors, signal heads), terminal/pin/port labels (VCC, GND, IN, OUT, COM, NO, NC), wire/bus/net tags, flow directions, feedback loops, and ratings.`;
+5. For dense or crossing-line schematics ("traffic-like" wiring/pipes): distinguish connected T-junctions/junction dots from non-connected crossovers/bridges, extract ALL readable component designators (R1, R4, R5, R14, R15, C2, U1, U2, U3, IC1, IC2A, IC3, Q1, K1, TR-1, V-101, P-1, HX-1, relays, switches, sensors), IC pin numbers & net labels (VCC, 5V, 3.3V, GND, CMP, GATE_CMD, RX-I, TX-O, DTR, IN, OUT, COM, NO, NC), op-amp/comparator inverting (-) vs non-inverting (+) connections, wire/bus tags, flow directions, and ratings.
+6. Strictly describe ONLY what is visibly inside THIS exact crop/tile: state exact background and trace colors visible in the pixels (e.g. white background — NEVER hallucinate a dark background) and NEVER cite headers or parts from adjacent panels outside this tile.
+7. Verify UART/serial crossover labels and pin numbers literally from the wire labels in this crop (e.g. check whether IC1 TXD connects through a series resistor to RX-I or TX-O rather than assuming same-name pins).`;
 
   const candidates = Array.from(
     new Set([

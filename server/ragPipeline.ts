@@ -1899,9 +1899,9 @@ RESPONSE CLARITY, GROUNDING & SEPARATION OF THEORY VS EQUATIONS:
 
   ### Detailed Concepts & Key Principles
   - Clear, distinct bullet points expanding definitions, boundary conditions, assumptions, physical behavior, and engineering implications found in the PDF evidence without repeating identical sentences.
-  - For schematic diagrams, circuits, P&IDs, and flow diagrams: explicitly detail the visible components/designators, pin/port/pipe connections, junctions, switches/valves, signal or flow paths, and electrical or process ratings directly observed in the schematic evidence. When tracing dense or crossing-line schematics, distinguish connected T-junctions/dots from non-connected crossovers, follow net/bus labels across quadrants, and trace every intermediate node or component in sequence.
+  - For schematic diagrams, circuits, P&IDs, and flow diagrams: explicitly detail the visible components/designators, exact IC pin numbers, op-amp/comparator (-) vs (+) inputs, pin/port/pipe connections, junctions, switches/valves, signal or flow paths, and electrical or process ratings directly observed in the schematic evidence. When tracing dense or crossing-line schematics, distinguish connected T-junctions/dots from non-connected crossovers, verify literal net labels at wire endpoints (e.g., whether TXD routes to RX-I or TX-O), follow net/bus labels across quadrants, and trace every intermediate node or component in sequence.
   - Clearly label any brief bridging clarification that goes beyond verbatim evidence as "(General context)".
-- Put ALL relevant mathematical formulas/equations in the dedicated structured "equations" array (separate from theory prose! If no equation exists in evidence for a conceptual query, return "equations": []):
+- Put ALL relevant mathematical formulas/equations in the dedicated structured "equations" array (separate from theory prose! For circuit schematics showing voltage dividers, linear regulator feedback networks like LM1117, comparator trip thresholds, or resistor current limits, ALWAYS derive and include the governing circuit equations & evaluated thresholds using the schematic's exact component designators and values. Only return "equations": [] for purely qualitative/non-quantitative questions):
   - "name": concise equation name or number (e.g., "Fourier's Law of Heat Conduction (1.8)")
   - "formula": valid LaTeX math (no outer $...$ wrappers) formatted for KaTeX rendering — use \\frac{}{} for fractions, proper Greek symbols (\\Delta, \\sigma, \\alpha, \\rho, \\partial, \\nabla), and subscripts/superscripts (e.g., "Q = \\frac{\\Delta T}{R_t}" or "q = -k \\frac{dT}{dx}" or "e_b(T) = \\sigma T^4")
   - "meaning": plain-English explanation of what the equation calculates AND every variable with its standard engineering units using clean inline $...$ KaTeX notation (e.g., "$q$: heat flux $[\\mathrm{W/m^2}]$, $k$: thermal conductivity $[\\mathrm{W/(m\\cdot K)}]$, $dT/dx$: temperature gradient $[\\mathrm{K/m}]$")
@@ -1914,7 +1914,7 @@ RESPONSE CLARITY, GROUNDING & SEPARATION OF THEORY VS EQUATIONS:
 STRICT GROUNDING RULES:
 1. Answer EXCLUSIVELY from retrieved EVIDENCE passages and attached images. Never fabricate facts, equations, units, figure numbers, or citations.
 2. If the evidence does NOT contain sufficient technical information to answer the question, state verbatim: "The uploaded documents do not contain sufficient evidence to answer this question.", set "informationFound": false, and keep "confidenceScore" <= 0.25.
-3. Every citation MUST use a real DOC_ID, DOCUMENT, PAGE_NUMBER, SECTION_TITLE, and CHUNK_ID from the provided EVIDENCE.`;
+3. Every citation MUST use a real DOC_ID, DOCUMENT, PAGE_NUMBER, SECTION_TITLE, and CHUNK_ID from the provided EVIDENCE. When an answer draws from multiple schematic blocks or quadrants, include a citation entry for EACH relevant schematic block/quadrant EVIDENCE passage used.`;
 
   const promptParts: Array<Record<string, unknown>> = [];
   for (const img of attachedImages) {
@@ -1933,7 +1933,12 @@ STRICT GROUNDING RULES:
   });
 
   const genStart = Date.now();
-  const preferredGenModel = attachedImages.length > 0 ? config.geminiVisionModel : config.geminiModel;
+  const preferredGenModel =
+    attachedImages.length > 0 && hasImageTargetDoc
+      ? config.geminiFallbackModels.find((m) => /^gemini-2\.5-flash$/i.test(m)) || config.geminiVisionModel
+      : attachedImages.length > 0
+        ? config.geminiVisionModel
+        : config.geminiModel;
 
   const buildGroundedCitationsFromSelected = (): Citation[] =>
     selectedCandidates.map((c) => {
@@ -2413,10 +2418,27 @@ STRICT GROUNDING RULES:
       });
     }
 
-    // Ensure at least top grounded body citations exist when informationFound=true and model returned empty citations
-    if (Boolean(rawParsed.informationFound) && validCitations.length === 0 && selectedCandidates.length > 0) {
-      validCitations.push(...buildGroundedCitationsFromSelected().slice(0, 3));
+    // Ensure all distinct visual zones/quadrants contributing to schematic answers appear cleanly without duplicate zone cards
+    const seenCiteKeys = new Set<string>();
+    const dedupedCitations: Citation[] = [];
+    const pushUniqueCitation = (c: Citation) => {
+      const key = `${c.docId}:${c.pageNumber}:${c.imageId || c.figureNumber || c.chunkId || ''}`;
+      if (seenCiteKeys.has(key)) return;
+      seenCiteKeys.add(key);
+      dedupedCitations.push(c);
+    };
+    validCitations.forEach(pushUniqueCitation);
+
+    if (Boolean(rawParsed.informationFound) && selectedCandidates.length > 0) {
+      if (dedupedCitations.length === 0 || (hasImageTargetDoc && dedupedCitations.length < 2)) {
+        for (const fallbackCite of buildGroundedCitationsFromSelected()) {
+          if (dedupedCitations.length >= 4) break;
+          pushUniqueCitation(fallbackCite);
+        }
+      }
     }
+    validCitations.length = 0;
+    validCitations.push(...dedupedCitations);
 
     diagnostics.stages.citationVerification = {
       status: validCitations.length > 0 ? 'success' : 'skipped',

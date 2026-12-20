@@ -111,18 +111,29 @@ function pdfRectToNormalized(
 function cropCanvasRegion(
   pageCanvas: Canvas,
   bbox: NormalizedBoundingBox,
-  maxDimension: number
+  maxDimension: number,
+  minDimension = 0
 ): { buffer: Buffer; thumbBuffer: Buffer; width: number; height: number } {
   const sx = Math.max(0, Math.floor(bbox.x * pageCanvas.width));
   const sy = Math.max(0, Math.floor(bbox.y * pageCanvas.height));
   const sw = Math.max(16, Math.min(pageCanvas.width - sx, Math.ceil(bbox.width * pageCanvas.width)));
   const sh = Math.max(16, Math.min(pageCanvas.height - sy, Math.ceil(bbox.height * pageCanvas.height)));
 
-  const cropCanvas = createCanvas(sw, sh);
+  const maxSide = Math.max(sw, sh);
+  let targetW = sw;
+  let targetH = sh;
+  if (minDimension > 0 && maxSide < minDimension) {
+    const upScale = Math.min(2.5, minDimension / maxSide);
+    targetW = Math.max(1, Math.round(sw * upScale));
+    targetH = Math.max(1, Math.round(sh * upScale));
+  }
+
+  const cropCanvas = createCanvas(targetW, targetH);
   const cctx = cropCanvas.getContext('2d');
+  cctx.imageSmoothingEnabled = true;
   cctx.fillStyle = '#ffffff';
-  cctx.fillRect(0, 0, sw, sh);
-  cctx.drawImage(pageCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
+  cctx.fillRect(0, 0, targetW, targetH);
+  cctx.drawImage(pageCanvas, sx, sy, sw, sh, 0, 0, targetW, targetH);
 
   const finalCanvas = resizeCanvasIfNeeded(cropCanvas, maxDimension);
   // Save crop as PNG for crisp OCR/Vision & exact asset endpoint compatibility
@@ -149,10 +160,10 @@ const QUADRANT_TILES: Array<{
   width: number;
   height: number;
 }> = [
-  { idSuffix: 'q1-tl', label: 'Quadrant 1 (Top-Left)', x: 0, y: 0, width: 0.57, height: 0.57 },
-  { idSuffix: 'q2-tr', label: 'Quadrant 2 (Top-Right)', x: 0.43, y: 0, width: 0.57, height: 0.57 },
-  { idSuffix: 'q3-bl', label: 'Quadrant 3 (Bottom-Left)', x: 0, y: 0.43, width: 0.57, height: 0.57 },
-  { idSuffix: 'q4-br', label: 'Quadrant 4 (Bottom-Right)', x: 0.43, y: 0.43, width: 0.57, height: 0.57 },
+  { idSuffix: 'q1-tl', label: 'Quadrant 1 (Top-Left)', x: 0, y: 0, width: 0.64, height: 0.64 },
+  { idSuffix: 'q2-tr', label: 'Quadrant 2 (Top-Right)', x: 0.36, y: 0, width: 0.64, height: 0.64 },
+  { idSuffix: 'q3-bl', label: 'Quadrant 3 (Bottom-Left)', x: 0, y: 0.36, width: 0.64, height: 0.64 },
+  { idSuffix: 'q4-br', label: 'Quadrant 4 (Bottom-Right)', x: 0.36, y: 0.36, width: 0.64, height: 0.64 },
 ];
 
 function sliceCanvasIntoOverlappingQuadrants(params: {
@@ -164,6 +175,7 @@ function sliceCanvasIntoOverlappingQuadrants(params: {
   pageHeight: number;
   associatedText: string;
   maxTileDim?: number;
+  minTileDim?: number;
   seenHashes?: Set<string>;
 }): ExtractedVisualRegion[] {
   const {
@@ -175,6 +187,7 @@ function sliceCanvasIntoOverlappingQuadrants(params: {
     pageHeight,
     associatedText,
     maxTileDim = 1800,
+    minTileDim = 1400,
     seenHashes,
   } = params;
 
@@ -188,7 +201,7 @@ function sliceCanvasIntoOverlappingQuadrants(params: {
       pageWidth,
       pageHeight,
     };
-    const cropped = cropCanvasRegion(sourceCanvas, bbox, maxTileDim);
+    const cropped = cropCanvasRegion(sourceCanvas, bbox, maxTileDim, minTileDim);
     const sha256 = crypto.createHash('sha256').update(cropped.buffer).digest('hex');
     if (seenHashes?.has(sha256)) continue;
     seenHashes?.add(sha256);
@@ -654,8 +667,8 @@ export async function extractStandaloneImageAsset(
 
   const regions: ExtractedVisualRegion[] = [overviewRegion];
 
-  // For dense / large ("traffic-like") schematic sheets, also generate 4 overlapping zoomed quadrant tiles at up to 1800px each
-  if (Math.max(srcW, srcH) >= 1200 || srcW * srcH >= 750_000) {
+  // For dense / large / multi-block schematic sheets, generate 4 overlapping zoomed quadrant tiles (upscaled >=1400px when needed)
+  if (Math.max(srcW, srcH) >= 900 || srcW * srcH >= 550_000) {
     const tileSourceCanvas = resizeCanvasIfNeeded(rawCanvas, 3200);
     const tileHashes = new Set<string>([sha256]);
     const quadrantTiles = sliceCanvasIntoOverlappingQuadrants({
@@ -667,6 +680,7 @@ export async function extractStandaloneImageAsset(
       pageHeight: outH,
       associatedText: `Engineering schematic "${docName}"`,
       maxTileDim: 1800,
+      minTileDim: 1400,
       seenHashes: tileHashes,
     });
     regions.push(...quadrantTiles);

@@ -147,8 +147,8 @@ STRICT INSTRUCTIONS:
 1. Describe ONLY what is actually visible in the image and supported by the extracted text.
 2. NEVER invent unreadable labels, component names, figure numbers, or numerical values.
 3. If any text, axis ticks, or labels in the image are blurry, small, or ambiguous, explicitly note that in "uncertaintyNotes".
-4. Identify diagram type (e.g., Shell and Tube Heat Exchanger, Electrical Circuit Diagram, Engineering Flowchart, Block Diagram, Stress-Strain Graph, Engineering Table, Technical Drawing).
-5. Extract visible components, connections/relationships, flow directions, inputs/outputs, and readable numerical values.`;
+4. Identify diagram type (e.g., Electrical Circuit Schematic, P&ID Process Flow Diagram, Piping & Instrumentation Diagram, Control Logic Schematic, Hydraulic/Pneumatic Schematic, Shell and Tube Heat Exchanger, Engineering Flowchart, Block Diagram, Stress-Strain Graph, Engineering Table, Technical Drawing).
+5. For schematic diagrams, carefully extract ALL readable component designators (e.g., R1, C2, U1, Q1, V-101, P-1, HX-1, switches, relays, sensors), terminal/pin/port labels (VCC, GND, IN, OUT), wire/pipe tags, signal/flow directions, feedback paths, and electrical/process ratings.`;
 
   const candidates = Array.from(
     new Set([

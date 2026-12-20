@@ -622,13 +622,13 @@ export default function App() {
         ) : (
           <>
             <Upload className="w-3.5 h-3.5" />
-            <span>Upload Engineering PDF(s)</span>
+            <span>Upload PDF / Schematic</span>
           </>
         )}
         <input
           ref={fileInputRef}
           type="file"
-          accept=".pdf,application/pdf"
+          accept=".pdf,application/pdf,.png,.jpg,.jpeg,.webp,.bmp,.gif,image/png,image/jpeg,image/webp,image/bmp,image/gif"
           multiple
           className="hidden"
           onChange={(e) => {

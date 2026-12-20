@@ -86,7 +86,7 @@ function analyzeQueryIntent(
   const asksGraph = /\b(graph|chart|plot|curve|axis|axes|trend|slope)\b/i.test(lower);
   const asksTable = /\b(table|tabular|row|column|schedule|matrix)\b/i.test(lower);
   const asksVisual =
-    /\b(diagram|figure|fig\.?|image|illustration|drawing|schematic|circuit|flowchart|block diagram|architecture|visual|shown|arrows?|flow path|components? in)\b/i.test(
+    /\b(diagram|figure|fig\.?|image|illustration|drawing|schematic|circuit|flowchart|block diagram|architecture|visual|shown|arrows?|flow path|components? in|wiring|pinout|pins?|terminal|node|loop|bypass|valve|pump|resistor|capacitor|inductor|diode|transistor|mosfet|op-amp|relay|breaker|bus|topology|p&id|trace|connects|connected)\b/i.test(
       lower
     ) || figMatches.length > 0;
   const asksCompareTextAndVisual =
@@ -833,6 +833,15 @@ export async function runHybridRAGQuery(params: {
   // Stage 1: Query Understanding & Expansion
   const quStart = Date.now();
   const qu = analyzeQueryIntent(params.prompt, params.conversationHistory);
+  const hasImageTargetDoc = targetDocs.some(
+    (d) =>
+      d.mimeType?.startsWith('image/') ||
+      /\.(png|jpe?g|webp|bmp|gif)$/i.test(d.storedFileName || d.name)
+  );
+  if (hasImageTargetDoc) {
+    qu.needsVisualEvidence = true;
+    if (qu.intent === 'text') qu.intent = 'multimodal';
+  }
   const quLatency = Date.now() - quStart;
 
   const extractionStatus: StageStatus =
@@ -1699,22 +1708,28 @@ export async function runHybridRAGQuery(params: {
     }
   }
 
-  // If user asked a visual question and no cropped/rendered page image exists yet (e.g. Fast Indexing mode),
-  // lazily render ONLY the top cited page on demand (~150-300ms) so Gemini Vision actually reads the diagram pixels!
-  if (attachedImages.length === 0 && qu.needsVisualEvidence) {
+  // If user asked a visual/schematic question and no cropped/rendered page image exists yet (e.g. Fast Indexing mode),
+  // lazily render ONLY the top cited page (or load standalone schematic image) on demand so Gemini Vision reads the pixels!
+  if (attachedImages.length < 2 && (qu.needsVisualEvidence || hasImageTargetDoc)) {
     for (const c of selectedCandidates) {
-      if (attachedImages.length >= 2) break;
+      if (attachedImages.length >= 3) break;
       const pageKey = `${c.chunk.docId}:page-${c.chunk.pageNumber}`;
       if (seenImageKeys.has(pageKey)) continue;
       const pageFileName = `page-${c.chunk.pageNumber}.png`;
       let buf = storage.readAssetBuffer(c.chunk.docId, pageFileName);
-      if (!buf && attachedImages.length === 0) {
+      if (!buf) {
         const docMeta = targetDocs.find((d) => d.id === c.chunk.docId);
-        const pdfBuf = docMeta ? storage.readPdfBuffer(docMeta.storedFileName) : null;
-        if (pdfBuf) {
+        const fileBuf = docMeta ? storage.readPdfBuffer(docMeta.storedFileName) : null;
+        if (fileBuf && docMeta) {
           try {
-            const { renderSinglePageForVisionOnDemand } = await import('./pdfMultimodal.js');
-            buf = await renderSinglePageForVisionOnDemand(pdfBuf, c.chunk.docId, c.chunk.pageNumber);
+            if (docMeta.mimeType?.startsWith('image/')) {
+              const { extractStandaloneImageAsset } = await import('./pdfMultimodal.js');
+              await extractStandaloneImageAsset(fileBuf, c.chunk.docId, docMeta.name);
+              buf = storage.readAssetBuffer(c.chunk.docId, pageFileName);
+            } else if (attachedImages.length === 0) {
+              const { renderSinglePageForVisionOnDemand } = await import('./pdfMultimodal.js');
+              buf = await renderSinglePageForVisionOnDemand(fileBuf, c.chunk.docId, c.chunk.pageNumber);
+            }
           } catch (lazyErr) {
             console.warn(
               `[RAG] Non-fatal on-demand page render failed (${c.chunk.docId} pg ${c.chunk.pageNumber}):`,
@@ -1726,7 +1741,11 @@ export async function runHybridRAGQuery(params: {
       if (buf) {
         seenImageKeys.add(pageKey);
         attachedImages.push({
-          label: `${c.chunk.docName} Page ${c.chunk.pageNumber} (Full Page)`,
+          label: `${c.chunk.docName} Page ${c.chunk.pageNumber} (${
+            targetDocs.find((d) => d.id === c.chunk.docId)?.mimeType?.startsWith('image/')
+              ? 'Schematic Diagram'
+              : 'Full Page'
+          })`,
           docId: c.chunk.docId,
           docName: c.chunk.docName,
           pageNumber: c.chunk.pageNumber,
@@ -1880,6 +1899,7 @@ RESPONSE CLARITY, GROUNDING & SEPARATION OF THEORY VS EQUATIONS:
 
   ### Detailed Concepts & Key Principles
   - Clear, distinct bullet points expanding definitions, boundary conditions, assumptions, physical behavior, and engineering implications found in the PDF evidence without repeating identical sentences.
+  - For schematic diagrams, circuits, P&IDs, and flow diagrams: explicitly detail the visible components/designators, pin/port/pipe connections, junctions, switches/valves, signal or flow paths, and electrical or process ratings directly observed in the schematic evidence.
   - Clearly label any brief bridging clarification that goes beyond verbatim evidence as "(General context)".
 - Put ALL relevant mathematical formulas/equations in the dedicated structured "equations" array (separate from theory prose! If no equation exists in evidence for a conceptual query, return "equations": []):
   - "name": concise equation name or number (e.g., "Fourier's Law of Heat Conduction (1.8)")

@@ -75,6 +75,8 @@ app.get('/readyz', (_req, res) => {
   });
 });
 
+const ALLOWED_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif']);
+
 const upload = multer({
   storage: multer.diskStorage({
     destination: (_req, _file, cb) => {
@@ -85,7 +87,8 @@ const upload = multer({
       }
     },
     filename: (_req, file, cb) => {
-      const safeExt = path.extname(file.originalname || '.pdf').toLowerCase() === '.pdf' ? '.pdf' : '.bin';
+      const ext = path.extname(file.originalname || '.pdf').toLowerCase();
+      const safeExt = ext === '.pdf' || ALLOWED_IMAGE_EXTS.has(ext) ? ext : '.bin';
       cb(null, `upload-${Date.now()}-${crypto.randomBytes(4).toString('hex')}${safeExt}`);
     },
   }),
@@ -96,8 +99,15 @@ const upload = multer({
   fileFilter: (_req, file, cb) => {
     const ext = path.extname(file.originalname || '').toLowerCase();
     const isPdfMime = file.mimetype === 'application/pdf' || file.mimetype === 'application/x-pdf';
-    if (ext !== '.pdf' && !isPdfMime) {
-      cb(new Error(`Unsupported file "${file.originalname}". Only PDF files (.pdf) are supported.`));
+    const isImageMime =
+      typeof file.mimetype === 'string' &&
+      /^image\/(png|jpeg|jpg|webp|bmp|gif)$/i.test(file.mimetype);
+    if (ext !== '.pdf' && !isPdfMime && !ALLOWED_IMAGE_EXTS.has(ext) && !isImageMime) {
+      cb(
+        new Error(
+          `Unsupported file "${file.originalname}". Supported formats: PDF (.pdf) and Schematic Images (.png, .jpg, .jpeg, .webp, .bmp).`
+        )
+      );
       return;
     }
     cb(null, true);
@@ -114,17 +124,45 @@ async function computeFileSha256(filePath: string): Promise<string> {
   });
 }
 
-function hasPdfHeader(filePath: string): boolean {
+type DetectedFileFormat =
+  | { kind: 'pdf'; ext: '.pdf'; mimeType: 'application/pdf' }
+  | { kind: 'image'; ext: '.png' | '.jpg' | '.webp' | '.bmp' | '.gif'; mimeType: string };
+
+function detectUploadedFileFormat(filePath: string): DetectedFileFormat | null {
   let fd: number | null = null;
   try {
     const stat = fs.statSync(filePath);
-    if (stat.size < 8) return false;
-    const headerBuf = Buffer.allocUnsafe(8);
+    if (stat.size < 8) return null;
+    const buf = Buffer.allocUnsafe(16);
     fd = fs.openSync(filePath, 'r');
-    const bytesRead = fs.readSync(fd, headerBuf, 0, 8, 0);
-    return bytesRead >= 5 && headerBuf.subarray(0, bytesRead).toString('latin1').includes('%PDF-');
+    const bytesRead = fs.readSync(fd, buf, 0, 16, 0);
+    if (bytesRead < 4) return null;
+
+    if (buf.subarray(0, bytesRead).toString('latin1').includes('%PDF-')) {
+      return { kind: 'pdf', ext: '.pdf', mimeType: 'application/pdf' };
+    }
+    if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+      return { kind: 'image', ext: '.png', mimeType: 'image/png' };
+    }
+    if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+      return { kind: 'image', ext: '.jpg', mimeType: 'image/jpeg' };
+    }
+    if (
+      bytesRead >= 12 &&
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP'
+    ) {
+      return { kind: 'image', ext: '.webp', mimeType: 'image/webp' };
+    }
+    if (buf[0] === 0x42 && buf[1] === 0x4d) {
+      return { kind: 'image', ext: '.bmp', mimeType: 'image/bmp' };
+    }
+    if (bytesRead >= 6 && /^GIF8[79]a$/.test(buf.subarray(0, 6).toString('ascii'))) {
+      return { kind: 'image', ext: '.gif', mimeType: 'image/gif' };
+    }
+    return null;
   } catch {
-    return false;
+    return null;
   } finally {
     if (fd !== null) {
       try {
@@ -726,21 +764,32 @@ app.get('/api/assets/:docId/:fileName', async (req, res) => {
     return res.sendFile(assetPath);
   }
 
-  // On-demand lazy thumbnail rendering for text-only pages that skipped pre-rendering
+  // On-demand lazy thumbnail rendering for text-only PDFs or standalone schematic images
   const thumbMatch = fileName.match(/^page-(\d+)-thumb\.png$/);
   if (thumbMatch) {
     const doc = storage.getDocumentById(docId);
     if (doc) {
-      const pdfBuffer = storage.readPdfBuffer(doc.storedFileName);
-      if (pdfBuffer) {
+      const fileBuffer = storage.readPdfBuffer(doc.storedFileName);
+      if (fileBuffer) {
         try {
-          const pageNum = parseInt(thumbMatch[1], 10);
-          const { renderSinglePageThumbnailOnDemand } = await import('./server/pdfMultimodal.js');
-          const buf = await renderSinglePageThumbnailOnDemand(pdfBuffer, docId, pageNum);
-          if (buf) {
-            res.setHeader('Content-Type', 'image/png');
-            res.setHeader('Cache-Control', 'public, max-age=3600');
-            return res.send(buf);
+          if (doc.mimeType?.startsWith('image/')) {
+            const { extractStandaloneImageAsset } = await import('./server/pdfMultimodal.js');
+            await extractStandaloneImageAsset(fileBuffer, docId, doc.name);
+            const buf = storage.readAssetBuffer(docId, fileName);
+            if (buf) {
+              res.setHeader('Content-Type', 'image/png');
+              res.setHeader('Cache-Control', 'public, max-age=3600');
+              return res.send(buf);
+            }
+          } else {
+            const pageNum = parseInt(thumbMatch[1], 10);
+            const { renderSinglePageThumbnailOnDemand } = await import('./server/pdfMultimodal.js');
+            const buf = await renderSinglePageThumbnailOnDemand(fileBuffer, docId, pageNum);
+            if (buf) {
+              res.setHeader('Content-Type', 'image/png');
+              res.setHeader('Cache-Control', 'public, max-age=3600');
+              return res.send(buf);
+            }
           }
         } catch (err) {
           console.warn(`[Assets] On-demand thumbnail error (${docId} pg ${thumbMatch[1]}):`, err);
@@ -881,7 +930,7 @@ app.post('/api/documents/upload', (req, res) => {
       if (uploadedFiles.length === 0) {
         return res.status(400).json({
           success: false,
-          error: 'At least one PDF file is required (multipart field "file" or "files").',
+          error: 'At least one PDF or schematic image file is required (multipart field "file" or "files").',
         });
       }
 
@@ -916,10 +965,11 @@ app.post('/api/documents/upload', (req, res) => {
       for (const file of uploadedFiles) {
         const tempPath = file.path;
         try {
-          if (!tempPath || !hasPdfHeader(tempPath)) {
+          const detected = tempPath ? detectUploadedFileFormat(tempPath) : null;
+          if (!tempPath || !detected) {
             errors.push({
               fileName: file.originalname,
-              error: 'Invalid PDF file signature (%PDF- header missing).',
+              error: 'Unsupported or invalid file signature. Upload a valid PDF or schematic image (.png, .jpg, .webp, .bmp).',
             });
             continue;
           }
@@ -936,25 +986,32 @@ app.post('/api/documents/upload', (req, res) => {
           }
 
           const docId = `doc-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
-          const storedFileName = `${docId}.pdf`;
+          const storedFileName = `${docId}${detected.ext}`;
           storage.savePdfFromFile(storedFileName, tempPath);
 
+          const isImage = detected.kind === 'image';
           const newDoc: EngineeringDoc = {
             id: docId,
             name: file.originalname,
-            category,
+            category: isImage && category === 'Engineering Specifications' ? 'Schematic Diagrams & Drawings' : category,
             uploadDate: new Date().toISOString().split('T')[0],
             createdAt: new Date().toISOString(),
             size: formatBytes(file.size),
             sizeBytes: file.size,
-            pageCount: 0,
-            summary: customSummary || `Engineering PDF: ${file.originalname}`,
+            pageCount: isImage ? 1 : 0,
+            summary:
+              customSummary ||
+              (isImage
+                ? `Engineering Schematic Diagram: ${file.originalname}`
+                : `Engineering PDF: ${file.originalname}`),
             sha256,
-            mimeType: 'application/pdf',
+            mimeType: detected.mimeType,
             storedFileName,
             processingMode,
             status: 'queued',
-            statusMessage: `PDF uploaded (${processingMode} mode). Queued for text-first extraction...`,
+            statusMessage: isImage
+              ? 'Schematic diagram uploaded. Queued for OCR, Gemini Vision & vector indexing...'
+              : `PDF uploaded (${processingMode} mode). Queued for text-first extraction...`,
             progress: 2,
             textIndexed: false,
             bm25Indexed: false,

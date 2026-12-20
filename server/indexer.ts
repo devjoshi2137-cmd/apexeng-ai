@@ -15,6 +15,7 @@ import {
 } from './pdfExtractor.js';
 import {
   extractMultimodalPageAssets,
+  extractStandaloneImageAsset,
   type ExtractedVisualRegion,
 } from './pdfMultimodal.js';
 import { PINECONE_INFERENCE_EMBED_MODEL, pineconeStore } from './pinecone.js';
@@ -464,12 +465,19 @@ export async function processAndIndexDocument(
     resumedFromCheckpoint: resumed,
   };
 
+  const isImageDoc = Boolean(
+    existing.mimeType?.startsWith('image/') ||
+      /\.(png|jpe?g|webp|bmp|gif)$/i.test(existing.storedFileName || existing.name)
+  );
+
   const shouldRunVisualPhase = () =>
-    pCfg.enableVisualDetection &&
-    (pCfg.processingMode !== 'fast' ||
-      cp.isScannedPdf ||
-      mode === 'retry_vision' ||
-      mode === 'retry_failed_pages');
+    isImageDoc ||
+    (pCfg.enableVisualDetection &&
+      (pCfg.processingMode !== 'fast' ||
+        cp.isScannedPdf ||
+        (cp.pageCount > 0 && cp.pageCount <= 15) ||
+        mode === 'retry_vision' ||
+        mode === 'retry_failed_pages'));
 
   const syncProgress = (
     status: DocumentStatus,
@@ -523,6 +531,259 @@ export async function processAndIndexDocument(
   };
 
   try {
+    // =========================================================================
+    // STANDALONE SCHEMATIC / ENGINEERING IMAGE PIPELINE (Same Upload Button)
+    // =========================================================================
+    if (isImageDoc) {
+      checkCancel();
+      syncProgress(
+        'rendering_visuals',
+        'extracting_images',
+        18,
+        `Preparing schematic diagram "${existing.name}" for OCR & Vision analysis...`,
+        { pageCount: 1, multimodalStatus: 'processing', error: undefined, lastErrorDetails: undefined }
+      );
+
+      const { region } = await extractStandaloneImageAsset(
+        pdfBuffer,
+        docId,
+        existing.name,
+        pCfg.maxImageDimension
+      );
+      cp.pageCount = 1;
+      cp.extractionDone = true;
+      cp.classificationDone = true;
+      cp.extractedRegionsDone = true;
+      cp.renderedPages = [1];
+      cp.textChunkingDone = true;
+      metrics.totalPages = 1;
+      metrics.processedPages = 1;
+      metrics.pagesRemaining = 0;
+      metrics.visualPagesDetected = 1;
+      metrics.pagesRendered = 1;
+      metrics.imagesDetected = 1;
+      storage.saveDetectedRegionsCache(docId, [region]);
+      storage.saveCheckpoint(docId, cp);
+
+      checkCancel();
+      if (pCfg.enableOcr && !cp.ocrDone[region.id]) {
+        syncProgress(
+          'ocr_processing',
+          'running_ocr',
+          40,
+          'Running OCR to extract schematic labels, component tags, and pinouts...'
+        );
+        const imgBuf = region.imageBuffer || storage.readAssetBuffer(docId, region.fileName);
+        if (imgBuf) {
+          const ocr = await ocrEngine.recognizeImage(imgBuf);
+          cp.ocrDone[region.id] = {
+            text: ocr.text,
+            confidence: ocr.confidence,
+            lowConfidence: ocr.lowConfidence,
+          };
+          metrics.ocrPagesCompleted = 1;
+          storage.saveCheckpoint(docId, cp);
+        }
+      }
+      cp.ocrStageDone = true;
+      const ocrResult = cp.ocrDone[region.id] || { text: '', confidence: 0, lowConfidence: false };
+
+      checkCancel();
+      let analyzedAsset: VisualAsset;
+      if (cp.visionDone[region.id]?.visionAnalyzed) {
+        analyzedAsset = cp.visionDone[region.id];
+      } else {
+        syncProgress(
+          'vision_analyzing',
+          'analyzing_diagrams',
+          62,
+          'Extracting schematic components, connections, and flow paths with Gemini Vision...',
+          { visualAssetCount: 1, ocrProcessed: Boolean(ocrResult.text) }
+        );
+        analyzedAsset = await analyzeVisualAssetWithGemini({
+          docId,
+          docName: existing.name,
+          region,
+          ocrText: ocrResult.text,
+          ocrConfidence: ocrResult.confidence,
+          ocrLowConfidence: ocrResult.lowConfidence,
+          enableVision: pCfg.enableVisionAnalysis,
+          retryAttempts: pCfg.retryAttempts,
+        });
+        if (analyzedAsset.visionAnalyzed) {
+          cp.visionDone[region.id] = analyzedAsset;
+          delete cp.visionFailed[region.id];
+          metrics.imagesAnalyzed = 1;
+        } else if (analyzedAsset.visionError) {
+          cp.visionFailed[region.id] = buildStageError('analyzing_diagrams', analyzedAsset.visionError, {
+            pageNumber: 1,
+            itemId: region.id,
+          });
+          metrics.failedItemsCount = 1;
+        }
+        storage.saveCheckpoint(docId, cp);
+      }
+
+      storage.replaceDocumentVisualAssets(docId, [analyzedAsset]);
+      let schematicChunks = buildVisualAndOcrChunks(docId, existing.name, [analyzedAsset], 0);
+      if (schematicChunks.length === 0) {
+        const fallbackText = `Engineering schematic diagram: ${existing.name}. ${ocrResult.text || analyzedAsset.visualDescription || ''}`.trim();
+        schematicChunks = [
+          {
+            id: `${docId}-vis-0`,
+            docId,
+            docName: existing.name,
+            pageNumber: 1,
+            pageEnd: 1,
+            chunkIndex: 0,
+            contentType: 'diagram',
+            text: fallbackText,
+            tokenCount: Math.max(10, Math.ceil(fallbackText.length / 4)),
+            charCount: fallbackText.length,
+            imageId: analyzedAsset.id,
+            figureTitle: existing.name,
+            visualDescription: analyzedAsset.visualDescription || fallbackText,
+            ocrText: ocrResult.text || undefined,
+            ocrConfidence: ocrResult.confidence,
+            bbox: region.bbox,
+            assetUrl: `/api/assets/${encodeURIComponent(docId)}/${encodeURIComponent(region.fileName)}`,
+            thumbUrl: `/api/assets/${encodeURIComponent(docId)}/${encodeURIComponent(region.thumbFileName)}`,
+          },
+        ];
+      }
+
+      storage.replaceDocumentChunks(docId, schematicChunks);
+      bm25Index.indexDocumentChunks(docId, schematicChunks);
+      cp.textBm25Done = true;
+      metrics.bm25Indexed = true;
+      metrics.bm25IndexedChunks = schematicChunks.length;
+      metrics.chunksGenerated = schematicChunks.length;
+
+      const vectorSelection = await selectActiveVectorStore();
+      const activeStore: VectorStoreAdapter | null = vectorSelection.store;
+      activeVectorProvider = vectorSelection.provider;
+      let embedModelUsed = config.geminiEmbeddingModel;
+      let embedDimUsed = config.geminiEmbeddingDim;
+      let storedCount = 0;
+
+      if (activeStore) {
+        syncProgress(
+          'indexing_qdrant',
+          'indexing_visual_chunks',
+          82,
+          `Indexing schematic vectors into ${vectorSelection.status.label}...`
+        );
+        try {
+          if (activeVectorProvider === 'pinecone' && !config.geminiApiKey) {
+            const infRes = await pineconeStore.embedPassagesWithInference(
+              schematicChunks.map((c) => c.text),
+              { chunkIds: schematicChunks.map((c) => c.id), shouldCancel: options?.shouldCancel }
+            );
+            embedModelUsed = infRes.model;
+            embedDimUsed = infRes.dimensions;
+            await activeStore.upsertDocumentChunks(schematicChunks, infRes.vectors, {
+              model: embedModelUsed,
+              dimensions: embedDimUsed,
+            });
+          } else {
+            const embRes = await generateDocumentEmbeddings(
+              schematicChunks.map((c) => c.text),
+              existing.name,
+              undefined,
+              {
+                chunkIds: schematicChunks.map((c) => c.id),
+                batchSize: pCfg.embeddingBatchSize,
+                concurrency: 1,
+                maxRetries: pCfg.retryAttempts,
+                failFastOnQuotaCooldown: true,
+                shouldCancel: options?.shouldCancel,
+              }
+            );
+            embedModelUsed = embRes.model;
+            embedDimUsed = embRes.dimensions;
+            await activeStore.upsertDocumentChunks(schematicChunks, embRes.vectors, {
+              model: embedModelUsed,
+              dimensions: embedDimUsed,
+            });
+          }
+          storedCount = schematicChunks.length;
+          cp.embeddedChunkIds = schematicChunks.map((c) => c.id);
+          if (activeVectorProvider === 'pinecone') {
+            cp.pineconeUpsertedChunkIds = schematicChunks.map((c) => c.id);
+            cp.textPineconeDone = true;
+          } else {
+            cp.qdrantUpsertedChunkIds = schematicChunks.map((c) => c.id);
+            cp.textQdrantDone = true;
+          }
+          cp.textEmbeddingsDone = true;
+        } catch (embErr) {
+          if (activeVectorProvider === 'pinecone' && isRateLimitError(embErr)) {
+            const infRes = await pineconeStore.embedPassagesWithInference(
+              schematicChunks.map((c) => c.text),
+              { chunkIds: schematicChunks.map((c) => c.id), shouldCancel: options?.shouldCancel }
+            );
+            embedModelUsed = infRes.model;
+            embedDimUsed = infRes.dimensions;
+            await activeStore.upsertDocumentChunks(schematicChunks, infRes.vectors, {
+              model: embedModelUsed,
+              dimensions: embedDimUsed,
+            });
+            storedCount = schematicChunks.length;
+            cp.embeddedChunkIds = schematicChunks.map((c) => c.id);
+            cp.pineconeUpsertedChunkIds = schematicChunks.map((c) => c.id);
+            cp.textPineconeDone = true;
+            cp.textEmbeddingsDone = true;
+          } else {
+            vectorAvailable = false;
+            cp.stageErrors = {
+              ...(cp.stageErrors || {}),
+              embeddingsGenerated: buildStageError('generating_embeddings', embErr),
+            };
+          }
+        }
+      }
+
+      cp.visionStageDone = Boolean(analyzedAsset.visionAnalyzed);
+      cp.multimodalComplete = Boolean(analyzedAsset.visionAnalyzed);
+      cp.multimodalChunkingDone = true;
+      cp.multimodalBm25Done = true;
+      storage.saveCheckpoint(docId, cp);
+
+      metrics.textIndexed = storedCount > 0;
+      metrics.embeddingsGenerated = storedCount;
+      metrics.vectorsStored = storedCount;
+      metrics.multimodalComplete = Boolean(analyzedAsset.visionAnalyzed);
+
+      const finalDoc = syncProgress(
+        'indexed',
+        'completed',
+        100,
+        analyzedAsset.visionAnalyzed
+          ? `Schematic Diagram Indexed (${analyzedAsset.mainComponents.length} components, ${schematicChunks.length} searchable segments).`
+          : `Schematic Diagram Ready (${schematicChunks.length} OCR/diagram segment(s) indexed).`,
+        {
+          pageCount: 1,
+          textIndexed: storedCount > 0 || schematicChunks.length > 0,
+          bm25Indexed: true,
+          multimodalStatus: analyzedAsset.visionAnalyzed ? 'completed' : 'skipped',
+          chunkCount: schematicChunks.length,
+          textChunkCount: 0,
+          visualChunkCount: schematicChunks.filter((c) => c.contentType !== 'ocr_text').length,
+          ocrChunkCount: schematicChunks.filter((c) => c.contentType === 'ocr_text').length,
+          visualAssetCount: 1,
+          visionAnalyzedCount: analyzedAsset.visionAnalyzed ? 1 : 0,
+          pageImagesGenerated: 1,
+          embeddedChunkCount: storedCount,
+          embeddingModel: embedModelUsed,
+          embeddingDimensions: embedDimUsed,
+          vectorProvider: storedCount > 0 ? activeVectorProvider : 'none',
+          ocrProcessed: Boolean(ocrResult.text),
+          ocrRequired: false,
+        }
+      );
+      return finalDoc!;
+    }
+
     // =========================================================================
     // PHASE A (TEXT-FIRST FAST PATH): EXTRACT TEXT -> CHUNKS -> BM25 -> EMBEDDINGS -> QDRANT
     // =========================================================================

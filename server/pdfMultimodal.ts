@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import path from 'path';
 import { createRequire } from 'module';
 import { pathToFileURL } from 'url';
-import { createCanvas, type Canvas } from '@napi-rs/canvas';
+import { createCanvas, loadImage, type Canvas } from '@napi-rs/canvas';
 import { config } from './config.js';
 import type { DetectedRawBox, ExtractedPage } from './pdfExtractor.js';
 import { storage } from './storage.js';
@@ -485,7 +485,83 @@ export async function renderSinglePageThumbnailOnDemand(
 }
 
 /**
- * On-demand single-page PNG renderer for Fast-Indexed docs when a user queries a specific Figure/Diagram/Graph.
+ * Decodes an uploaded standalone schematic diagram / engineering image (.png/.jpg/.webp/.bmp),
+ * normalizes it to crisp high-res PNG + thumbnail on disk, and returns an ExtractedVisualRegion for OCR & Gemini Vision.
+ */
+export async function extractStandaloneImageAsset(
+  imageBuffer: Buffer,
+  docId: string,
+  docName: string,
+  maxDimension = config.maxImageDimension
+): Promise<{
+  region: ExtractedVisualRegion;
+  width: number;
+  height: number;
+}> {
+  const img = await loadImage(imageBuffer);
+  const srcW = Math.max(1, img.width || 100);
+  const srcH = Math.max(1, img.height || 100);
+
+  const rawCanvas = createCanvas(srcW, srcH);
+  const rawCtx = rawCanvas.getContext('2d');
+  rawCtx.fillStyle = '#ffffff';
+  rawCtx.fillRect(0, 0, srcW, srcH);
+  rawCtx.drawImage(img, 0, 0, srcW, srcH);
+
+  const scaled = resizeCanvasIfNeeded(rawCanvas, Math.max(1200, maxDimension));
+  const pngBuffer = scaled.toBuffer('image/png');
+  const thumbBuffer = createScaledThumbnail(scaled, 340);
+
+  const regionFile = 'page-1-region-1.png';
+  const pageFile = 'page-1.png';
+  const thumbFile = 'page-1-thumb.png';
+
+  storage.saveAssetBuffer(docId, regionFile, pngBuffer);
+  storage.saveAssetBuffer(docId, pageFile, pngBuffer);
+  storage.saveAssetBuffer(docId, thumbFile, thumbBuffer);
+
+  const sha256 = crypto.createHash('sha256').update(pngBuffer).digest('hex');
+  const outW = scaled.width;
+  const outH = scaled.height;
+
+  if (scaled !== rawCanvas) {
+    scaled.width = 0;
+    scaled.height = 0;
+  }
+  rawCanvas.width = 0;
+  rawCanvas.height = 0;
+
+  return {
+    width: outW,
+    height: outH,
+    region: {
+      id: `${docId}-p1-schematic`,
+      pageNumber: 1,
+      sourceKind: 'embedded_image',
+      bbox: {
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+        pageWidth: outW,
+        pageHeight: outH,
+      },
+      imageWidth: outW,
+      imageHeight: outH,
+      sha256,
+      fileName: regionFile,
+      thumbFileName: thumbFile,
+      figureTitle: docName,
+      associatedText: `Standalone engineering schematic / technical diagram uploaded as "${docName}".`,
+      needsOcr: true,
+      needsVision: true,
+      imageBuffer: pngBuffer,
+    },
+  };
+}
+
+/**
+ * On-demand single-page PNG renderer for Fast-Indexed docs when a user queries a specific Figure/Diagram/Graph/Schematic.
  */
 export async function renderSinglePageForVisionOnDemand(
   pdfBuffer: Buffer,
@@ -514,7 +590,7 @@ export async function renderSinglePageForVisionOnDemand(
   try {
     if (pageNumber < 1 || pageNumber > pdfDoc.numPages) return null;
     const page = await pdfDoc.getPage(pageNumber);
-    const scale = Math.max(1.2, Math.min(2.2, config.previewRenderDpi / 72));
+    const scale = Math.max(1.4, Math.min(2.4, config.highResRenderDpi / 72));
     const vp = page.getViewport({ scale });
     const canvas = createCanvas(Math.ceil(vp.width), Math.ceil(vp.height));
     const ctx = canvas.getContext('2d');
@@ -527,7 +603,7 @@ export async function renderSinglePageForVisionOnDemand(
       canvas: canvas as unknown as HTMLCanvasElement,
     }).promise;
 
-    const fullBuf = createScaledThumbnail(canvas, 1200);
+    const fullBuf = createScaledThumbnail(canvas, 1600);
     const thumbBuf = createScaledThumbnail(canvas, 340);
     storage.saveAssetBuffer(docId, pageFileName, fullBuf);
     storage.saveAssetBuffer(docId, `page-${pageNumber}-thumb.png`, thumbBuf);

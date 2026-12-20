@@ -59,6 +59,14 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     (NormalizedBoundingBox & { pageNumber?: number; label?: string }) | null
   >(highlightBox || null);
 
+  const isImageDoc = Boolean(
+    doc.mimeType?.startsWith('image/') || /\.(png|jpe?g|webp|bmp|gif)$/i.test(doc.name)
+  );
+  const [imageNaturalSize, setImageNaturalSize] = useState<{ width: number; height: number }>({
+    width: 0,
+    height: 0,
+  });
+
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const textLayerRef = useRef<HTMLDivElement | null>(null);
   const viewportContainerRef = useRef<HTMLDivElement | null>(null);
@@ -83,6 +91,19 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
       .then((data) => {
         if (!cancelled && data.success && Array.isArray(data.assets)) {
           setDocAssets(data.assets);
+          if (isImageDoc && data.assets.length > 0) {
+            const firstAsset: VisualAsset = data.assets[0];
+            const copyParts = [
+              firstAsset.diagramType ? `Diagram Type: ${firstAsset.diagramType}` : '',
+              firstAsset.visualDescription || '',
+              firstAsset.technicalExplanation || '',
+              firstAsset.mainComponents?.length
+                ? `Components: ${firstAsset.mainComponents.join(', ')}`
+                : '',
+              firstAsset.ocrText ? `OCR Labels:\n${firstAsset.ocrText}` : '',
+            ].filter(Boolean);
+            setCurrentPageText(copyParts.join('\n\n'));
+          }
         }
       })
       .catch(() => {
@@ -91,7 +112,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [doc.id, doc.visualAssetCount, doc.status]);
+  }, [doc.id, doc.visualAssetCount, doc.status, isImageDoc]);
 
   useEffect(() => {
     let cancelled = false;
@@ -101,8 +122,40 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     setError(null);
     setPdfDoc(null);
     setHasAutoFitted(false);
+    setImageNaturalSize({ width: 0, height: 0 });
 
     const fileUrl = `/api/documents/${encodeURIComponent(doc.id)}/file`;
+
+    if (isImageDoc) {
+      setNumPages(1);
+      setCurrentPage(1);
+      setPageInput('1');
+      const img = new Image();
+      img.onload = () => {
+        if (cancelled) return;
+        const w = Math.max(1, img.naturalWidth || 800);
+        const h = Math.max(1, img.naturalHeight || 600);
+        setImageNaturalSize({ width: w, height: h });
+        setCanvasCssSize({ width: w, height: h });
+        const containerW = viewportContainerRef.current
+          ? Math.max(280, viewportContainerRef.current.clientWidth - 48)
+          : 480;
+        const autoScale = Math.max(0.25, Math.min(1.5, Number((containerW / w).toFixed(2))));
+        setZoom(autoScale);
+        setHasAutoFitted(true);
+        setLoading(false);
+      };
+      img.onerror = () => {
+        if (cancelled) return;
+        setError('Failed to load schematic diagram image.');
+        setLoading(false);
+      };
+      img.src = fileUrl;
+      return () => {
+        cancelled = true;
+      };
+    }
+
     const loadingTask = pdfjsLib.getDocument({ url: fileUrl });
 
     loadingTask.promise
@@ -295,7 +348,15 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   };
 
   const handleFitWidth = async () => {
-    if (!pdfDoc || !viewportContainerRef.current) return;
+    if (!viewportContainerRef.current) return;
+    if (isImageDoc) {
+      if (imageNaturalSize.width <= 0) return;
+      const containerWidth = Math.max(280, viewportContainerRef.current.clientWidth - 48);
+      const fitScale = Number((containerWidth / imageNaturalSize.width).toFixed(2));
+      setZoom(Math.max(0.25, Math.min(2.5, fitScale)));
+      return;
+    }
+    if (!pdfDoc) return;
     const page = await pdfDoc.getPage(currentPage);
     const baseViewport = page.getViewport({ scale: 1 });
     const containerWidth = Math.max(320, viewportContainerRef.current.clientWidth - 48);
@@ -561,8 +622,23 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
 
         {!loading && !error && (
           <div className="relative w-fit mx-auto shadow-2xl shadow-black/60 rounded-lg overflow-hidden border border-slate-800 bg-white select-text">
-            <canvas ref={canvasRef} className="block" />
-            <div ref={textLayerRef} className="textLayer" />
+            {isImageDoc ? (
+              <img
+                src={`/api/documents/${encodeURIComponent(doc.id)}/file`}
+                alt={doc.name}
+                style={{
+                  width: imageNaturalSize.width > 0 ? `${Math.round(imageNaturalSize.width * zoom)}px` : 'auto',
+                  height: 'auto',
+                  maxWidth: 'none',
+                }}
+                className="block"
+              />
+            ) : (
+              <>
+                <canvas ref={canvasRef} className="block" />
+                <div ref={textLayerRef} className="textLayer" />
+              </>
+            )}
 
             {/* Bounding-Box Source Highlight Overlay */}
             {showHighlightOnCurrentPage && activeHighlight && (

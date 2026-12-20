@@ -37,15 +37,26 @@ export const UploadView: React.FC<UploadViewProps> = ({
 
   const handleFilesChosen = (files: FileList | null) => {
     if (!files) return;
-    const pdfs = Array.from(files).filter((f) => f.name.toLowerCase().endsWith('.pdf'));
-    if (pdfs.length !== files.length) {
-      setErrorMsg('Only PDF (.pdf) documents are supported. Non-PDF files were ignored.');
+    const isSupportedFile = (f: File) => {
+      const lower = f.name.toLowerCase();
+      return (
+        lower.endsWith('.pdf') ||
+        /\.(png|jpe?g|webp|bmp|gif)$/i.test(lower) ||
+        f.type === 'application/pdf' ||
+        /^image\/(png|jpeg|jpg|webp|bmp|gif)$/i.test(f.type)
+      );
+    };
+    const validFiles = Array.from(files).filter(isSupportedFile);
+    if (validFiles.length !== files.length) {
+      setErrorMsg(
+        'Only PDF documents (.pdf) and schematic diagram images (.png, .jpg, .jpeg, .webp, .bmp) are supported.'
+      );
     } else {
       setErrorMsg(null);
     }
     setSelectedFiles((prev) => {
       const existingNames = new Set(prev.map((p) => `${p.name}:${p.size}`));
-      return [...prev, ...pdfs.filter((p) => !existingNames.has(`${p.name}:${p.size}`))];
+      return [...prev, ...validFiles.filter((p) => !existingNames.has(`${p.name}:${p.size}`))];
     });
   };
 
@@ -103,7 +114,7 @@ export const UploadView: React.FC<UploadViewProps> = ({
             Upload Engineering Documents
           </h2>
           <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">
-            Upload engineering textbooks, technical specifications, standards, or manuals with text, formulas, tables, and diagrams for cited question answering.
+            Upload engineering textbooks, PDFs with embedded drawings, or standalone schematic diagram images with formulas, tables, and circuits for cited question answering.
           </p>
         </div>
 
@@ -129,7 +140,7 @@ export const UploadView: React.FC<UploadViewProps> = ({
             <input
               ref={inputRef}
               type="file"
-              accept=".pdf,application/pdf"
+              accept=".pdf,application/pdf,.png,.jpg,.jpeg,.webp,.bmp,.gif,image/png,image/jpeg,image/webp,image/bmp,image/gif"
               multiple
               className="hidden"
               onChange={(e) => {
@@ -141,10 +152,10 @@ export const UploadView: React.FC<UploadViewProps> = ({
               <FileUp className="w-6 h-6" />
             </div>
             <p className="text-sm font-semibold text-white">
-              Drag & drop engineering PDFs here, or click to browse
+              Drag & drop engineering PDFs or schematic diagrams here, or click to browse
             </p>
             <p className="text-xs text-slate-400 mt-1">
-              Supports large technical textbooks • Preserves formulas, tables, and figures
+              Supports technical PDFs (.pdf) and schematic diagram images (.png, .jpg, .webp)
             </p>
           </div>
 
@@ -269,7 +280,7 @@ export const UploadView: React.FC<UploadViewProps> = ({
               ) : (
                 <>
                   <Upload className="w-4 h-4" />
-                  <span>Upload PDF{selectedFiles.length === 1 ? '' : 's'} ({selectedFiles.length})</span>
+                  <span>Upload File{selectedFiles.length === 1 ? '' : 's'} ({selectedFiles.length})</span>
                 </>
               )}
             </button>

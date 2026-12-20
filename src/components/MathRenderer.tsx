@@ -60,6 +60,7 @@ function repairCorruptedLatex(raw: string): string {
   // Repair orphaned "ext{...}" / "ext..." caused when "\t" was already stripped by an upstream parser
   s = s
     .replace(/(^|[\s\d_(,{=+\-*/])ext\{([A-Za-z0-9_.,\-\s]+)\}/g, '$1\\mathrm{$2}')
+    .replace(/(^|[\s\d_(,{=+\-*/])ext(ohm|ohms|Hz|kHz|MHz|kV|mV|mA|uF|nF|pF|V|A|W|kW|MW|s|ms)\b/gi, '$1\\mathrm{$2}')
     .replace(/([A-Za-z])_?ext(inf|infty)\b/g, '$1_{\\infty}')
     .replace(/([A-Za-z])_?ext(min|max|in|out|amb|gas|fluid|body)\b/g, '$1_{\\mathrm{$2}}')
     .replace(/(^|[\s_(,{=])ext([A-Z][A-Za-z0-9]*)\b/g, '$1\\mathrm{$2}');
@@ -248,7 +249,15 @@ export function renderInlineWithMath(segment: string): React.ReactNode {
         (w) => !/^(?:frac|sqrt|cdot|times|delta|partial|nabla|sigma|alpha|beta|gamma|rho|theta|infty|mathrm|text|body|slab|left|right)$/.test(w)
       );
       if (proseWords.length > 5 && !/\\(?:frac|partial|nabla|Delta|sigma|alpha|rho|cdot|mathrm)/.test(rawInner)) {
-        return part;
+        return part
+      .replace(/\\Omega\b/g, 'Ω')
+      .replace(/\\omega\b/g, 'ω')
+      .replace(/\\mu\b/g, 'µ')
+      .replace(/\\Delta\b/g, 'Δ')
+      .replace(/\\pm\b/g, '±')
+      .replace(/\\approx\b/g, '≈')
+      .replace(/\\times\b/g, '×')
+      .replace(/\\cdot\b/g, '·');
       }
       const inner = replaceUnicodeSymbols(rawInner.trim());
       return (
@@ -287,7 +296,15 @@ export function renderInlineWithMath(segment: string): React.ReactNode {
       );
     }
 
-    return part;
+    return part
+      .replace(/\\Omega\b/g, 'Ω')
+      .replace(/\\omega\b/g, 'ω')
+      .replace(/\\mu\b/g, 'µ')
+      .replace(/\\Delta\b/g, 'Δ')
+      .replace(/\\pm\b/g, '±')
+      .replace(/\\approx\b/g, '≈')
+      .replace(/\\times\b/g, '×')
+      .replace(/\\cdot\b/g, '·');
   });
 }
 

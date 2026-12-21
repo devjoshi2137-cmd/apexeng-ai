@@ -6,8 +6,10 @@ import {
   CheckCircle2,
   ChevronRight,
   Cpu,
+  ExternalLink,
   Eye,
   FileText,
+  Globe,
   Layers,
   Loader2,
   Menu,
@@ -1289,6 +1291,78 @@ export default function App() {
                               onInspectSource={openDocumentSource}
                             />
                           )}
+
+                          {/* Supplemental Google Web Context Card (Strictly Separate from Uploaded Document Citations) */}
+                          {msg.result?.webInsights &&
+                            (msg.result.webInsights.topicSummary ||
+                              msg.result.webInsights.keyTakeaways.length > 0) && (
+                              <div className="rounded-xl glass-subcard border border-emerald-500/25 p-4 space-y-3">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex items-center space-x-2">
+                                    <Globe className="w-4 h-4 text-emerald-400 shrink-0" />
+                                    <h4 className="text-xs font-semibold tracking-wide text-emerald-300">
+                                      Related Engineering Context (Google Search)
+                                    </h4>
+                                  </div>
+                                  <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-300 border border-emerald-500/25">
+                                    External Reference
+                                  </span>
+                                </div>
+
+                                {msg.result.webInsights.topicSummary && (
+                                  <p className="text-xs text-slate-200 leading-relaxed">
+                                    {renderInlineWithMath(msg.result.webInsights.topicSummary)}
+                                  </p>
+                                )}
+
+                                {msg.result.webInsights.keyTakeaways.length > 0 && (
+                                  <div className="space-y-1.5">
+                                    <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                                      Supplemental Specs &amp; Technical Notes
+                                    </div>
+                                    <ul className="space-y-1 list-disc list-inside text-xs text-slate-300 leading-relaxed">
+                                      {msg.result.webInsights.keyTakeaways.map((item, idx) => (
+                                        <li key={idx}>{renderInlineWithMath(item)}</li>
+                                      ))}
+                                    </ul>
+                                  </div>
+                                )}
+
+                                {msg.result.webInsights.practicalApplications.length > 0 && (
+                                  <div className="space-y-1.5">
+                                    <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                                      Practical Applications &amp; Design Notes
+                                    </div>
+                                    <ul className="space-y-1 list-disc list-inside text-xs text-slate-300 leading-relaxed">
+                                      {msg.result.webInsights.practicalApplications.map((app, idx) => (
+                                        <li key={idx}>{renderInlineWithMath(app)}</li>
+                                      ))}
+                                    </ul>
+                                  </div>
+                                )}
+
+                                {msg.result.webInsights.sources.length > 0 && (
+                                  <div className="pt-2 border-t border-white/[0.06] flex flex-wrap items-center gap-1.5">
+                                    <span className="text-[10px] text-slate-400 mr-1">Web Sources:</span>
+                                    {msg.result.webInsights.sources.map((src, idx) => (
+                                      <a
+                                        key={idx}
+                                        href={src.url}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="inline-flex items-center space-x-1 text-[11px] px-2.5 py-1 rounded-lg bg-slate-900/80 hover:bg-slate-800 border border-white/[0.08] text-emerald-300 hover:text-emerald-200 transition-colors"
+                                        title={src.title}
+                                      >
+                                        <span className="truncate max-w-[180px]">
+                                          {src.domain || src.title}
+                                        </span>
+                                        <ExternalLink className="w-3 h-3 shrink-0" />
+                                      </a>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            )}
 
                           {msg.result?.suggestedFollowUps &&
                             msg.result.suggestedFollowUps.length > 0 && (

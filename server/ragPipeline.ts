@@ -7,6 +7,7 @@ import { generateQueryEmbedding, getGeminiClient } from './embeddings.js';
 import { PINECONE_INFERENCE_EMBED_MODEL, pineconeStore } from './pinecone.js';
 import { selectActiveVectorStore } from './vectorStore.js';
 import { storage } from './storage.js';
+import { runGoogleWebResearch } from './webSearch.js';
 import type {
   BM25Candidate,
   ChunkRole,
@@ -52,6 +53,10 @@ export function resolveRetrievalConfig(overrides?: Partial<RetrievalConfig>): Re
     rerankTopN: clampInt(overrides?.rerankTopN, 1, 15, config.rerankTopN),
     enableReranker:
       typeof overrides?.enableReranker === 'boolean' ? overrides.enableReranker : config.enableReranker,
+    enableWebSearch:
+      typeof overrides?.enableWebSearch === 'boolean'
+        ? overrides.enableWebSearch
+        : config.enableWebSearch,
     bm25K1: clampFloat(overrides?.bm25K1, 0.2, 3.0, config.bm25K1),
     bm25B: clampFloat(overrides?.bm25B, 0.0, 1.0, config.bm25B),
   };
@@ -2278,81 +2283,93 @@ STRICT GROUNDING RULES:
     };
   }
 
+  const webResearchPromise =
+    cfg.enableWebSearch && config.geminiApiKey
+      ? runGoogleWebResearch({
+          prompt: params.prompt,
+          technicalSubject: qu.technicalSubject,
+          topChunks: selectedCandidates.map((c) => c.chunk),
+        }).catch(() => undefined)
+      : Promise.resolve(undefined);
+
   try {
-    const genRes = await generateContentWithModelFallback(
-      preferredGenModel,
-      [{ role: 'user', parts: promptParts }],
-      {
-        systemInstruction,
-        temperature: 0.1,
-        maxOutputTokens: 4096,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            answer: { type: Type.STRING },
-            informationFound: { type: Type.BOOLEAN },
-            visualLimitations: { type: Type.STRING },
-            equations: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  name: { type: Type.STRING },
-                  formula: { type: Type.STRING },
-                  meaning: { type: Type.STRING },
-                  sourcePage: { type: Type.STRING },
+    const [genRes, webInsights] = await Promise.all([
+      generateContentWithModelFallback(
+        preferredGenModel,
+        [{ role: 'user', parts: promptParts }],
+        {
+          systemInstruction,
+          temperature: 0.1,
+          maxOutputTokens: 4096,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              answer: { type: Type.STRING },
+              informationFound: { type: Type.BOOLEAN },
+              visualLimitations: { type: Type.STRING },
+              equations: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    name: { type: Type.STRING },
+                    formula: { type: Type.STRING },
+                    meaning: { type: Type.STRING },
+                    sourcePage: { type: Type.STRING },
+                  },
+                  required: ['formula'],
                 },
-                required: ['formula'],
+              },
+              citations: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    docId: { type: Type.STRING },
+                    documentName: { type: Type.STRING },
+                    pageNumber: { type: Type.INTEGER },
+                    sectionOrPage: { type: Type.STRING },
+                    sectionTitle: { type: Type.STRING },
+                    figureNumber: { type: Type.STRING },
+                    contentType: { type: Type.STRING },
+                    excerpt: { type: Type.STRING },
+                    chunkId: { type: Type.STRING },
+                  },
+                  required: ['documentName', 'pageNumber', 'sectionOrPage', 'excerpt'],
+                },
+              },
+              keyParameters: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    parameter: { type: Type.STRING },
+                    value: { type: Type.STRING },
+                    sourcePage: { type: Type.STRING },
+                  },
+                  required: ['parameter', 'value'],
+                },
+              },
+              confidenceScore: { type: Type.NUMBER },
+              suggestedFollowUps: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
               },
             },
-            citations: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  docId: { type: Type.STRING },
-                  documentName: { type: Type.STRING },
-                  pageNumber: { type: Type.INTEGER },
-                  sectionOrPage: { type: Type.STRING },
-                  sectionTitle: { type: Type.STRING },
-                  figureNumber: { type: Type.STRING },
-                  contentType: { type: Type.STRING },
-                  excerpt: { type: Type.STRING },
-                  chunkId: { type: Type.STRING },
-                },
-                required: ['documentName', 'pageNumber', 'sectionOrPage', 'excerpt'],
-              },
-            },
-            keyParameters: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  parameter: { type: Type.STRING },
-                  value: { type: Type.STRING },
-                  sourcePage: { type: Type.STRING },
-                },
-                required: ['parameter', 'value'],
-              },
-            },
-            confidenceScore: { type: Type.NUMBER },
-            suggestedFollowUps: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-            },
+            required: [
+              'answer',
+              'informationFound',
+              'citations',
+              'keyParameters',
+              'confidenceScore',
+              'suggestedFollowUps',
+            ],
           },
-          required: [
-            'answer',
-            'informationFound',
-            'citations',
-            'keyParameters',
-            'confidenceScore',
-            'suggestedFollowUps',
-          ],
-        },
-      }
-    );
+        }
+      ),
+      webResearchPromise,
+    ]);
 
     diagnostics.stages.generation = {
       status: 'success',
@@ -2542,6 +2559,7 @@ STRICT GROUNDING RULES:
         retrievalMode,
         fallbackNotice,
         lowConfidenceWarning,
+        webInsights,
         suggestedFollowUps: Array.isArray(rawParsed.suggestedFollowUps)
           ? rawParsed.suggestedFollowUps.slice(0, 4)
           : [],
@@ -2550,6 +2568,7 @@ STRICT GROUNDING RULES:
       documentsUsed: targetDocs.map((d) => ({ id: d.id, name: d.name })),
     };
   } catch (err) {
+    const webInsights = await webResearchPromise;
     const msg = err instanceof Error ? err.message : String(err);
     diagnostics.stages.generation = {
       status: 'failed',
@@ -2599,6 +2618,7 @@ STRICT GROUNDING RULES:
           fallbackNotice: combinedFallback,
           lowConfidenceWarning:
             cal.score < 0.42 ? 'Low confidence fallback output — verify directly in cited PDF pages.' : undefined,
+          webInsights,
           suggestedFollowUps: synth.followUps,
         },
         diagnostics,

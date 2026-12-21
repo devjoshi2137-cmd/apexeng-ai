@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Cpu, RotateCcw, Search, SlidersHorizontal, X } from 'lucide-react';
+import { Cpu, Globe, RotateCcw, Search, SlidersHorizontal, X } from 'lucide-react';
 import type { PipelinePerformanceConfig, RetrievalConfig } from '../types';
 
 export const DEFAULT_RETRIEVAL_CONFIG: RetrievalConfig = {
@@ -10,6 +10,7 @@ export const DEFAULT_RETRIEVAL_CONFIG: RetrievalConfig = {
   vectorWeight: 1.2,
   rerankTopN: 6,
   enableReranker: true,
+  enableWebSearch: true,
   bm25K1: 1.5,
   bm25B: 0.75,
 };
@@ -425,7 +426,25 @@ export const RetrievalSettingsModal: React.FC<RetrievalSettingsModalProps> = ({
                   type="checkbox"
                   checked={config.enableReranker}
                   onChange={(e) => onChange({ ...config, enableReranker: e.target.checked })}
-                  className="rounded border-slate-700 bg-slate-900 text-cyan-500"
+                  className="rounded border-slate-700 bg-slate-900 text-amber-500"
+                />
+              </label>
+
+              <label className="flex items-center justify-between p-3 rounded-xl bg-slate-950 border border-slate-800 cursor-pointer">
+                <div className="flex items-start space-x-2.5 pr-3">
+                  <Globe className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-medium text-white">Auto-Search Google for Extra Context</div>
+                    <div className="text-[11px] text-slate-400">
+                      Automatically retrieves external datasheet specs, tolerances, and engineering context from Google alongside your PDF or schematic citations.
+                    </div>
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={config.enableWebSearch ?? true}
+                  onChange={(e) => onChange({ ...config, enableWebSearch: e.target.checked })}
+                  className="rounded border-slate-700 bg-slate-900 text-emerald-500"
                 />
               </label>
             </>
@@ -447,7 +466,7 @@ export const RetrievalSettingsModal: React.FC<RetrievalSettingsModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="px-4 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold"
+            className="px-4 py-1.5 rounded-lg btn-amber-copper text-xs font-semibold"
           >
             Apply Settings
           </button>

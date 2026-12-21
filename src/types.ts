@@ -264,6 +264,7 @@ export interface RetrievalConfig {
   vectorWeight: number;
   rerankTopN: number;
   enableReranker: boolean;
+  enableWebSearch?: boolean;
   bm25K1: number;
   bm25B: number;
 }
@@ -386,6 +387,23 @@ export interface ExtractedEquation {
   sourcePage?: string;
 }
 
+export interface WebSearchSource {
+  title: string;
+  url: string;
+  domain?: string;
+}
+
+export interface WebInsights {
+  enabled: boolean;
+  searchQueries: string[];
+  topicSummary: string;
+  keyTakeaways: string[];
+  practicalApplications: string[];
+  sources: WebSearchSource[];
+  latencyMs?: number;
+  error?: string;
+}
+
 export interface RAGResponse {
   answer: string;
   equations?: ExtractedEquation[];
@@ -404,6 +422,7 @@ export interface RAGResponse {
   fallbackNotice?: string;
   lowConfidenceWarning?: string;
   visualLimitations?: string;
+  webInsights?: WebInsights;
   suggestedFollowUps: string[];
 }
 

@@ -603,8 +603,8 @@ async function generateContentWithModelFallback(
   const ai = getGeminiClient();
   const activeDefaults = ['gemini-3.5-flash-lite', 'gemini-3-flash', 'gemini-2.5-flash'];
   const rawList = [
-    ...(cachedWorkingGenModel ? [cachedWorkingGenModel] : []),
     preferredModel,
+    ...(cachedWorkingGenModel && preferredModel === config.geminiModel ? [cachedWorkingGenModel] : []),
     ...config.geminiFallbackModels,
     ...activeDefaults,
   ];
@@ -636,8 +636,12 @@ async function generateContentWithModelFallback(
             )
           ),
         ]);
+        const rawOutText = (response.text || '').trim();
+        if (!rawOutText) {
+          throw new Error(`Gemini model "${model}" returned an empty response body.`);
+        }
         cachedWorkingGenModel = model;
-        return { text: response.text || '', modelUsed: model };
+        return { text: rawOutText, modelUsed: model };
       } catch (err) {
         lastErr = err;
         const msg = err instanceof Error ? err.message : String(err);

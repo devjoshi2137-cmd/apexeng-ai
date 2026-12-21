@@ -148,7 +148,7 @@ function buildConfigSnapshot() {
     rerankTopN: parseIntEnv('RERANK_TOP_N', 6),
     enableReranker: parseBoolEnv('ENABLE_RERANKER', true),
     enableWebSearch: parseBoolEnv('ENABLE_WEB_SEARCH', true),
-    webSearchTimeoutMs: parseIntEnv('WEB_SEARCH_TIMEOUT_MS', 10000),
+    webSearchTimeoutMs: parseIntEnv('WEB_SEARCH_TIMEOUT_MS', 14000),
 
     // Upload & Embedding Batch Controls (Token-budgeted + adaptive TPM pacing)
     maxFileSizeBytes: parseIntEnv('MAX_FILE_SIZE_MB', 250) * 1024 * 1024,

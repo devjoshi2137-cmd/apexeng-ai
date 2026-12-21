@@ -250,14 +250,15 @@ export function renderInlineWithMath(segment: string): React.ReactNode {
       );
       if (proseWords.length > 5 && !/\\(?:frac|partial|nabla|Delta|sigma|alpha|rho|cdot|mathrm)/.test(rawInner)) {
         return part
-      .replace(/\\Omega\b/g, 'Ω')
-      .replace(/\\omega\b/g, 'ω')
-      .replace(/\\mu\b/g, 'µ')
-      .replace(/\\Delta\b/g, 'Δ')
-      .replace(/\\pm\b/g, '±')
-      .replace(/\\approx\b/g, '≈')
-      .replace(/\\times\b/g, '×')
-      .replace(/\\cdot\b/g, '·');
+      .replace(/([\dA-Za-z]\s*)[\u0326\u2126]/g, '$1\u03A9')
+      .replace(/\\Omega\b/g, '\u03A9')
+      .replace(/\\omega\b/g, '\u03C9')
+      .replace(/\\mu\b/g, '\u00B5')
+      .replace(/\\Delta\b/g, '\u0394')
+      .replace(/\\pm\b/g, '\u00B1')
+      .replace(/\\approx\b/g, '\u2248')
+      .replace(/\\times\b/g, '\u00D7')
+      .replace(/\\cdot\b/g, '\u00B7');
       }
       const inner = replaceUnicodeSymbols(rawInner.trim());
       return (
@@ -297,14 +298,15 @@ export function renderInlineWithMath(segment: string): React.ReactNode {
     }
 
     return part
-      .replace(/\\Omega\b/g, 'Ω')
-      .replace(/\\omega\b/g, 'ω')
-      .replace(/\\mu\b/g, 'µ')
-      .replace(/\\Delta\b/g, 'Δ')
-      .replace(/\\pm\b/g, '±')
-      .replace(/\\approx\b/g, '≈')
-      .replace(/\\times\b/g, '×')
-      .replace(/\\cdot\b/g, '·');
+      .replace(/([\dA-Za-z]\s*)[\u0326\u2126]/g, '$1\u03A9')
+      .replace(/\\Omega\b/g, '\u03A9')
+      .replace(/\\omega\b/g, '\u03C9')
+      .replace(/\\mu\b/g, '\u00B5')
+      .replace(/\\Delta\b/g, '\u0394')
+      .replace(/\\pm\b/g, '\u00B1')
+      .replace(/\\approx\b/g, '\u2248')
+      .replace(/\\times\b/g, '\u00D7')
+      .replace(/\\cdot\b/g, '\u00B7');
   });
 }
 

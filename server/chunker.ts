@@ -37,8 +37,15 @@ export function isTocLikeText(text: string): boolean {
   return false;
 }
 
+export function isCommercialOrTransactionalText(text: string): boolean {
+  return /\b(?:e-?way\s*bill|ewb\s*no|tax\s*invoice|proforma\s*invoice|invoice\s*(?:no|number|date|#)|order\s*number|purchase\s*order|p\.?\s*o\.?\s*(?:no|number)|payment\s*receipt|receipt\s*(?:no|number|#)|credit\s*memo|debit\s*memo|memorandum|bill\s+of\s+exchange|gstin|hsn|sac|drawer|drawee|payee|cgst|sgst|igst|sub\s*total|subtotal|grand\s*total|total\s*due|amount\s*due|bill\s+to|ship\s+to|remit\s+to|bsb|iban|swift)\b/i.test(
+    text || ''
+  );
+}
+
 export function isFrontMatterOrMetadataText(text: string, pageNumber?: number): boolean {
   if (!text) return false;
+  if (isCommercialOrTransactionalText(text)) return false;
   const lower = text.toLowerCase();
 
   // Strong copyright / publishing / cataloging / permission markers
@@ -75,11 +82,7 @@ export function isFrontMatterOrMetadataText(text: string, pageNumber?: number): 
   }
 
   // Never misclassify commercial/financial documents (invoices, e-way bills, POs, receipts, memos, bills of exchange) as textbook front matter
-  if (
-    /\b(?:e-?way\s*bill|ewb\s*no|tax\s*invoice|invoice\s*(?:no|number|#)|purchase\s*order|p\.?\s*o\.?\s*(?:no|number)|payment\s*receipt|receipt\s*(?:no|number|#)|credit\s*memo|debit\s*memo|memorandum|bill\s+of\s+exchange|gstin|hsn|drawer|drawee|payee|cgst|sgst|igst|grand\s*total)\b/i.test(
-      lower
-    )
-  ) {
+  if (isCommercialOrTransactionalText(text)) {
     return false;
   }
 
@@ -441,7 +444,7 @@ export function chunkExtractedPages(
     } else if (enteredBackMatterIndex && page.pageNumber > Math.max(30, pages.length * 0.7)) {
       pageRole = 'index';
     }
-    // Keep pre-Chapter-1 early pages (Roman-numeral preface continuations, cover pages) in front_matter until Chapter 1 / Part I begins
+    // Keep pre-Chapter-1 early pages (Roman-numeral preface continuations, cover pages) in front_matter ONLY for multi-chapter books (> 25 pages) and non-commercial docs
     const startsMainBodyHere =
       /(?:^|\n)\s*(?:Part\s+[IVX]+\b|Chapter\s+1\b|1\.\s+[A-Z][a-zA-Z\s]{3,}|1\.1\s+[A-Z][a-zA-Z\s]{3,})/m.test(
         cleanedPageText
@@ -449,7 +452,13 @@ export function chunkExtractedPages(
     if (startsMainBodyHere && pageRole !== 'toc' && pageRole !== 'index') {
       seenFirstBodyChapter = true;
       pageRole = 'body';
-    } else if (!seenFirstBodyChapter && page.pageNumber <= 14 && pageRole === 'body') {
+    } else if (
+      pages.length > 25 &&
+      !seenFirstBodyChapter &&
+      page.pageNumber <= 14 &&
+      pageRole === 'body' &&
+      !isCommercialOrTransactionalText(cleanedPageText)
+    ) {
       pageRole = 'front_matter';
     }
 

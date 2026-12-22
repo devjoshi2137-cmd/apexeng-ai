@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import { Type } from '@google/genai';
 import { bm25Index } from './bm25.js';
-import { classifyChunkRole, isTocLikeText } from './chunker.js';
+import { classifyChunkRole, isCommercialOrTransactionalText, isTocLikeText } from './chunker.js';
 import { config } from './config.js';
 import { generateQueryEmbedding, getGeminiClient } from './embeddings.js';
 import { PINECONE_INFERENCE_EMBED_MODEL, pineconeStore } from './pinecone.js';
@@ -265,9 +265,12 @@ const isTocChunkText = isTocLikeText;
 
 function classifyCandidateRole(
   chunk: DocumentChunk,
-  options: { wantsToc: boolean; wantsFrontMatter: boolean; wantsIndex: boolean }
+  options: { wantsToc: boolean; wantsFrontMatter: boolean; wantsIndex: boolean; shortDocIds?: Set<string> }
 ): { role: ChunkRole; excluded: boolean } {
-  const role = classifyChunkRole(chunk.text, chunk.pageNumber, chunk.chunkRole);
+  const bypassStaleFrontMatter =
+    chunk.chunkRole === 'front_matter' &&
+    (options.shortDocIds?.has(chunk.docId) || isCommercialOrTransactionalText(chunk.text));
+  const role = classifyChunkRole(chunk.text, chunk.pageNumber, bypassStaleFrontMatter ? undefined : chunk.chunkRole);
   const excluded =
     (role === 'toc' && !options.wantsToc) ||
     (role === 'front_matter' && !options.wantsFrontMatter) ||
@@ -920,7 +923,7 @@ export async function runHybridRAGQuery(params: {
       d.documentCategoryType || ''
     )
   );
-  const isCommercialDomain =
+  let isCommercialDomain =
     hasSpreadsheetTargetDoc ||
     hasCommercialDocType ||
     /\b(e-?way\s*bill|ewb|invoice|purchase\s*order|receipt|credit\s*memo|debit\s*memo|bill\s+of\s+exchange|gstin|hsn|drawer|drawee|payee|excel|spreadsheet)\b/i.test(
@@ -1394,10 +1397,14 @@ export async function runHybridRAGQuery(params: {
     return false;
   };
   const boostedChunkScores = new Map<string, number>();
+  const shortDocIds = new Set(
+    targetDocs.filter((d) => (d.pageCount || 0) > 0 && d.pageCount <= 25).map((d) => d.id)
+  );
   const roleOptions = {
     wantsToc: qu.wantsToc,
     wantsFrontMatter: qu.wantsFrontMatter,
     wantsIndex: qu.wantsIndex,
+    shortDocIds,
   };
   const wantsProblemsOrRefs = /\b(problem|homework|exercise|reference|bibliography|citation)\b/i.test(params.prompt);
   if (
@@ -1948,6 +1955,10 @@ export async function runHybridRAGQuery(params: {
       diagnostics,
       documentsUsed: targetDocs.map((d) => ({ id: d.id, name: d.name })),
     };
+  }
+
+  if (!isCommercialDomain && selectedCandidates.some((c) => isCommercialOrTransactionalText(c.chunk.text))) {
+    isCommercialDomain = true;
   }
 
   // Stage 8: Compact Grounded Multimodal Answer Generation

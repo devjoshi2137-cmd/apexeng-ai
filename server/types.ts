@@ -226,7 +226,11 @@ export interface EngineeringDoc {
   sha256: string;
   mimeType: string;
   storedFileName: string;
-  fileKind?: 'pdf' | 'image' | 'spreadsheet';
+  fileKind?: 'pdf' | 'image' | 'spreadsheet' | 'youtube';
+  sourceUrl?: string;
+  youtubeVideoId?: string;
+  youtubeThumbnailUrl?: string;
+  durationSeconds?: number;
   documentCategoryType?: string;
   sheetNames?: string[];
   sheetCount?: number;
@@ -551,4 +555,31 @@ export interface SpreadsheetWorkbookPreview {
   docName: string;
   sheetCount: number;
   sheets: SpreadsheetSheetPreview[];
+}
+
+export interface YoutubeSegmentPreview {
+  index: number;
+  startSeconds: number;
+  endSeconds: number;
+  timestampLabel: string;
+  title: string;
+  text: string;
+}
+
+export interface YoutubeVideoPreview {
+  docId: string;
+  videoId: string;
+  canonicalUrl: string;
+  embedUrl: string;
+  thumbnailUrl: string;
+  title: string;
+  channelName: string;
+  channelUrl?: string;
+  durationSeconds?: number;
+  publishDate?: string;
+  viewCount?: string;
+  description: string;
+  aiOverview?: string;
+  transcriptLanguage?: string;
+  segments: YoutubeSegmentPreview[];
 }

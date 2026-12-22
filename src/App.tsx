@@ -11,6 +11,7 @@ import {
   FileText,
   Globe,
   Layers,
+  Link2,
   Loader2,
   Menu,
   Moon,
@@ -23,6 +24,7 @@ import {
   Sun,
   Trash2,
   Upload,
+  Video,
   X,
   XCircle,
   Zap,
@@ -211,6 +213,9 @@ export default function App() {
   const [promptInput, setPromptInput] = useState<string>('');
   const [isQuerying, setIsQuerying] = useState<boolean>(false);
   const [isSidebarUploading, setIsSidebarUploading] = useState<boolean>(false);
+  const [youtubeUrlInput, setYoutubeUrlInput] = useState<string>('');
+  const [isImportingYoutube, setIsImportingYoutube] = useState<boolean>(false);
+  const [youtubeImportError, setYoutubeImportError] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [serverOffline, setServerOffline] = useState<boolean>(false);
 
@@ -402,6 +407,46 @@ export default function App() {
       setBannerError(err instanceof Error ? err.message : 'PDF upload failed');
     } finally {
       setIsSidebarUploading(false);
+    }
+  };
+
+  const handleImportYoutubeLink = async () => {
+    const trimmed = youtubeUrlInput.trim();
+    if (!trimmed || isImportingYoutube) return;
+    setIsImportingYoutube(true);
+    setYoutubeImportError(null);
+    setBannerError(null);
+
+    try {
+      const res = await fetch('/api/documents/import-youtube', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: trimmed }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        if (res.status === 409 && data.duplicates?.[0]?.existingDocId) {
+          const existingId = data.duplicates[0].existingDocId as string;
+          setSelectedDocIds((prev) => Array.from(new Set([...prev, existingId])));
+        }
+        throw new Error(data.error || `Failed to import link (${res.status})`);
+      }
+
+      const added: EngineeringDoc[] = data.documents || (data.document ? [data.document] : []);
+      if (added.length > 0) {
+        setDocuments((prev) => [...added, ...prev]);
+        setSelectedDocIds((prev) => Array.from(new Set([...prev, ...added.map((d) => d.id)])));
+        setPreviewDoc(added[0]);
+        setPreviewTargetPage(1);
+        setPreviewHighlightBox(null);
+        setActiveTab('agent');
+      }
+      setYoutubeUrlInput('');
+      void fetchHealth();
+    } catch (err) {
+      setYoutubeImportError(err instanceof Error ? err.message : 'Failed to import YouTube link');
+    } finally {
+      setIsImportingYoutube(false);
     }
   };
 
@@ -705,6 +750,53 @@ export default function App() {
         />
       </button>
 
+      {/* Import YouTube Video Link Box directly below the Upload button */}
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void handleImportYoutubeLink();
+        }}
+        className="rounded-xl border border-slate-800/90 bg-slate-900/65 p-2.5 space-y-2 shrink-0"
+      >
+        <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+          <span className="flex items-center space-x-1.5">
+            <Video className="w-3.5 h-3.5 text-red-400" />
+            <span>Import YouTube Link</span>
+          </span>
+        </div>
+        <input
+          type="url"
+          value={youtubeUrlInput}
+          onChange={(e) => {
+            setYoutubeUrlInput(e.target.value);
+            if (youtubeImportError) setYoutubeImportError(null);
+          }}
+          placeholder="Paste YouTube video link (https://youtu.be/...)"
+          disabled={isImportingYoutube}
+          className="w-full glass-input rounded-lg px-2.5 py-1.5 text-xs focus:outline-none focus:border-amber-500/70 transition-colors"
+        />
+        {youtubeImportError && (
+          <p className="text-[11px] text-red-300 leading-snug">{youtubeImportError}</p>
+        )}
+        <button
+          type="submit"
+          disabled={isImportingYoutube || !youtubeUrlInput.trim()}
+          className="w-full py-2 px-3 rounded-lg bg-slate-800/90 hover:bg-slate-700/90 disabled:opacity-50 border border-slate-700/80 hover:border-amber-500/50 text-xs font-semibold text-amber-300 flex items-center justify-center space-x-1.5 cursor-pointer transition-colors"
+        >
+          {isImportingYoutube ? (
+            <>
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              <span>Uploading link...</span>
+            </>
+          ) : (
+            <>
+              <Link2 className="w-3.5 h-3.5" />
+              <span>upload link here</span>
+            </>
+          )}
+        </button>
+      </form>
+
       <div className="relative shrink-0">
         <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
         <input
@@ -756,11 +848,15 @@ export default function App() {
                       </h3>
                       <div className="text-[10px] text-slate-400 mt-0.5">
                         {doc.size} •{' '}
-                        {doc.pageCount
-                          ? doc.fileKind === 'spreadsheet' || /\.(xlsx|xls|xlsm|xlsb|csv|tsv|ods)$/i.test(doc.name)
-                            ? `${doc.pageCount} sheet${doc.pageCount === 1 ? '' : 's'}`
-                            : `${doc.pageCount} pgs`
-                          : 'parsing...'}
+                        {doc.fileKind === 'youtube' || Boolean(doc.youtubeVideoId)
+                          ? doc.durationSeconds
+                            ? `${Math.floor(doc.durationSeconds / 60)}:${String(doc.durationSeconds % 60).padStart(2, '0')} • ${doc.pageCount || 1} segs`
+                            : `${doc.pageCount || 1} segs`
+                          : doc.pageCount
+                            ? doc.fileKind === 'spreadsheet' || /\.(xlsx|xls|xlsm|xlsb|csv|tsv|ods)$/i.test(doc.name)
+                              ? `${doc.pageCount} sheet${doc.pageCount === 1 ? '' : 's'}`
+                              : `${doc.pageCount} pgs`
+                            : 'parsing...'}
                         {doc.visualAssetCount > 0 ? ` • ${doc.visualAssetCount} figs` : ''}
                       </div>
                     </div>

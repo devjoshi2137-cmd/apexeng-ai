@@ -14,8 +14,10 @@ import {
   Layers,
   Loader2,
   Maximize2,
+  Play,
   Search,
   Table2,
+  Video,
   X,
   ZoomIn,
   ZoomOut,
@@ -25,6 +27,7 @@ import type {
   NormalizedBoundingBox,
   SpreadsheetWorkbookPreview,
   VisualAsset,
+  YoutubeVideoPreview,
 } from '../types';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -72,11 +75,13 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   const isSpreadsheetDoc = Boolean(
     doc.fileKind === 'spreadsheet' || /\.(xlsx|xls|xlsm|xlsb|csv|tsv|ods)$/i.test(doc.name)
   );
+  const isYoutubeDoc = Boolean(doc.fileKind === 'youtube' || doc.youtubeVideoId);
   const [imageNaturalSize, setImageNaturalSize] = useState<{ width: number; height: number }>({
     width: 0,
     height: 0,
   });
   const [spreadsheetPreview, setSpreadsheetPreview] = useState<SpreadsheetWorkbookPreview | null>(null);
+  const [youtubePreview, setYoutubePreview] = useState<YoutubeVideoPreview | null>(null);
   const [sheetSearch, setSheetSearch] = useState<string>('');
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -137,6 +142,34 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     setImageNaturalSize({ width: 0, height: 0 });
 
     const fileUrl = `/api/documents/${encodeURIComponent(doc.id)}/file`;
+
+    if (isYoutubeDoc) {
+      fetch(`/api/documents/${encodeURIComponent(doc.id)}/youtube`)
+        .then((r) => r.json())
+        .then((data) => {
+          if (cancelled) return;
+          if (!data.success || !data.preview) {
+            throw new Error(data.error || 'Failed to load YouTube video transcript preview');
+          }
+          const preview = data.preview as YoutubeVideoPreview;
+          setYoutubePreview(preview);
+          const count = Math.max(1, preview.segments.length || 1);
+          setNumPages(count);
+          const startSeg = targetPage && targetPage >= 1 && targetPage <= count ? targetPage : 1;
+          setCurrentPage(startSeg);
+          setPageInput(String(startSeg));
+          setHasAutoFitted(true);
+          setLoading(false);
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          setError(err instanceof Error ? err.message : 'Failed to load YouTube preview.');
+          setLoading(false);
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
 
     if (isSpreadsheetDoc) {
       fetch(`/api/documents/${encodeURIComponent(doc.id)}/spreadsheet`)
@@ -429,6 +462,23 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     setCurrentPageText(lines.join('\n'));
   }, [isSpreadsheetDoc, activeSheet, doc.name]);
 
+  const activeYoutubeSegment =
+    isYoutubeDoc && youtubePreview
+      ? youtubePreview.segments[Math.max(0, Math.min(youtubePreview.segments.length - 1, currentPage - 1))] ||
+        youtubePreview.segments[0] ||
+        null
+      : null;
+
+  useEffect(() => {
+    if (!isYoutubeDoc || !youtubePreview) return;
+    const parts = [
+      `${youtubePreview.title} (${youtubePreview.channelName})`,
+      youtubePreview.canonicalUrl,
+      activeYoutubeSegment ? `[${activeYoutubeSegment.timestampLabel}] ${activeYoutubeSegment.title}\n${activeYoutubeSegment.text}` : '',
+    ].filter(Boolean);
+    setCurrentPageText(parts.join('\n\n'));
+  }, [isYoutubeDoc, youtubePreview, activeYoutubeSegment]);
+
   const currentPageAssets = docAssets.filter((a) => a.pageNumber === currentPage);
   const showHighlightOnCurrentPage =
     activeHighlight &&
@@ -465,12 +515,28 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
             </button>
           )}
           <a
-            href={`/api/documents/${encodeURIComponent(doc.id)}/file?download=1`}
+            href={
+              isYoutubeDoc && youtubePreview
+                ? youtubePreview.canonicalUrl
+                : `/api/documents/${encodeURIComponent(doc.id)}/file?download=1`
+            }
+            target={isYoutubeDoc ? '_blank' : undefined}
+            rel={isYoutubeDoc ? 'noreferrer' : undefined}
             className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-[11px] font-medium flex items-center space-x-1.5 transition-colors border border-slate-700/70"
-            title={isSpreadsheetDoc ? 'Download original Excel / CSV file' : isImageDoc ? 'Download original image' : 'Download original PDF'}
+            title={
+              isYoutubeDoc
+                ? 'Open video on YouTube'
+                : isSpreadsheetDoc
+                  ? 'Download original Excel / CSV file'
+                  : isImageDoc
+                    ? 'Download original image'
+                    : 'Download original PDF'
+            }
           >
             <Download className="w-3.5 h-3.5 text-amber-400" />
-            <span className="hidden sm:inline">{isSpreadsheetDoc ? 'Excel/CSV' : isImageDoc ? 'Image' : 'PDF'}</span>
+            <span className="hidden sm:inline">
+              {isYoutubeDoc ? 'YouTube' : isSpreadsheetDoc ? 'Excel/CSV' : isImageDoc ? 'Image' : 'PDF'}
+            </span>
           </a>
           <a
             href={`/api/documents/${encodeURIComponent(doc.id)}/file`}
@@ -513,7 +579,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
             }}
             className="flex items-center space-x-1.5 text-xs text-slate-300"
           >
-            <span>{isSpreadsheetDoc ? 'Sheet' : 'Page'}</span>
+            <span>{isYoutubeDoc ? 'Segment' : isSpreadsheetDoc ? 'Sheet' : 'Page'}</span>
             <input
               type="text"
               value={pageInput}
@@ -685,7 +751,75 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         )}
 
         {!loading && !error && (
-          isSpreadsheetDoc && activeSheet ? (
+          isYoutubeDoc && youtubePreview ? (
+            <div className="space-y-3 select-text">
+              <div className="rounded-xl overflow-hidden border border-slate-800 bg-black aspect-video w-full shadow-xl">
+                <iframe
+                  src={`${youtubePreview.embedUrl}?start=${activeYoutubeSegment?.startSeconds || 0}&rel=0`}
+                  title={youtubePreview.title}
+                  className="w-full h-full"
+                  allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                  allowFullScreen
+                />
+              </div>
+
+              <div className="rounded-xl border border-slate-800 bg-slate-900/90 p-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center space-x-2 min-w-0">
+                    <Video className="w-4 h-4 text-red-400 shrink-0" />
+                    <span className="text-xs font-semibold text-white truncate">
+                      {youtubePreview.channelName}
+                    </span>
+                    {youtubePreview.transcriptLanguage && (
+                      <span className="px-2 py-0.5 rounded-full bg-red-500/15 border border-red-500/35 text-[10px] font-semibold text-red-300">
+                        Captions: {youtubePreview.transcriptLanguage}
+                      </span>
+                    )}
+                  </div>
+                  <a
+                    href={`${youtubePreview.canonicalUrl}&t=${activeYoutubeSegment?.startSeconds || 0}s`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-[11px] text-amber-300 hover:underline flex items-center space-x-1"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    <span>Watch @ {activeYoutubeSegment?.timestampLabel || '00:00'}</span>
+                  </a>
+                </div>
+
+                {youtubePreview.segments.length > 1 && (
+                  <div className="flex flex-wrap gap-1.5 pt-1 border-t border-slate-800/80">
+                    {youtubePreview.segments.map((seg) => (
+                      <button
+                        key={seg.index}
+                        type="button"
+                        onClick={() => goToPage(seg.index)}
+                        className={`px-2 py-1 rounded-lg text-[11px] font-mono border flex items-center space-x-1 transition-colors ${
+                          seg.index === activeYoutubeSegment?.index
+                            ? 'bg-amber-500/20 border-amber-500/60 text-amber-300'
+                            : 'bg-slate-950 border-slate-800 text-slate-300 hover:bg-slate-800'
+                        }`}
+                      >
+                        <Play className="w-2.5 h-2.5" />
+                        <span>{seg.timestampLabel}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {activeYoutubeSegment && (
+                <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-3 space-y-2">
+                  <div className="text-xs font-semibold text-amber-300">
+                    {activeYoutubeSegment.title}
+                  </div>
+                  <div className="text-xs text-slate-200 leading-relaxed whitespace-pre-wrap max-h-[45vh] overflow-y-auto">
+                    {activeYoutubeSegment.text}
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : isSpreadsheetDoc && activeSheet ? (
             <div className="space-y-3 select-text">
               {/* Multi-Sheet Selector Pills */}
               {spreadsheetPreview && spreadsheetPreview.sheets.length > 1 && (

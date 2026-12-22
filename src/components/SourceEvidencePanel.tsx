@@ -8,8 +8,10 @@ import {
   Image as ImageIcon,
   Layers,
   Maximize2,
+  Play,
   ScanText,
   Table2,
+  Video,
   X,
 } from 'lucide-react';
 import type { Citation, ContentType, NormalizedBoundingBox } from '../types';
@@ -91,6 +93,12 @@ export const SourceEvidencePanel: React.FC<SourceEvidencePanelProps> = ({
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
         {citations.map((cite, idx) => {
+          const isYoutubeCite =
+            Boolean(cite.sectionOrPage?.startsWith('Segment ')) ||
+            Boolean(cite.pageThumbUrl?.includes('ytimg.com')) ||
+            Boolean(cite.sectionTitle?.startsWith('Transcript [')) ||
+            Boolean(cite.sectionTitle?.startsWith('Overview & Summary ('));
+          const isSpreadsheetCite = /\.(xlsx|xls|xlsm|xlsb|csv|tsv|ods)$/i.test(cite.documentName);
           const meta = getTypeMeta(cite.contentType || 'text');
           const Icon = meta.icon;
           const previewThumb = cite.thumbUrl || cite.pageThumbUrl;
@@ -143,12 +151,16 @@ export const SourceEvidencePanel: React.FC<SourceEvidencePanelProps> = ({
 
                 <div className="min-w-0 flex-1 space-y-1.5">
                   <div className="flex flex-wrap items-center justify-between gap-1.5">
-                    <span
-                      className={`inline-flex items-center space-x-1 text-[10px] font-semibold px-2 py-0.5 rounded-md border ${meta.badgeClass}`}
-                    >
-                      <Icon className="w-3 h-3" />
-                      <span>{meta.label}</span>
-                    </span>
+                  <span
+                    className={`inline-flex items-center space-x-1 text-[10px] font-semibold px-2 py-0.5 rounded-md border ${
+                      isYoutubeCite
+                        ? 'bg-red-500/15 text-red-300 border-red-500/30'
+                        : getTypeMeta(cite.contentType || 'text').badgeClass
+                    }`}
+                  >
+                    {isYoutubeCite ? <Video className="w-3 h-3" /> : (() => { const I = getTypeMeta(cite.contentType || 'text').icon; return <I className="w-3 h-3" />; })()}
+                    <span>{isYoutubeCite ? 'YouTube Video' : getTypeMeta(cite.contentType || 'text').label}</span>
+                  </span>
                   </div>
 
                   <div>
@@ -156,9 +168,11 @@ export const SourceEvidencePanel: React.FC<SourceEvidencePanelProps> = ({
                       {cite.documentName}
                     </div>
                     <div className="text-[11px] text-amber-400 font-medium">
-                      {/\.(xlsx|xls|xlsm|xlsb|csv|tsv|ods)$/i.test(cite.documentName)
+                      {isSpreadsheetCite
                         ? `Sheet ${cite.pageNumber}`
-                        : `Page ${cite.pageNumber}`}
+                        : isYoutubeCite
+                          ? `Segment ${cite.pageNumber}`
+                          : `Page ${cite.pageNumber}`}
                       {cite.sectionTitle ? ` • ${cite.sectionTitle}` : ''}
                       {cite.figureNumber && !cite.sectionTitle?.includes(cite.figureNumber) ? ` • ${cite.figureNumber}` : ''}
                     </div>
@@ -214,11 +228,13 @@ export const SourceEvidencePanel: React.FC<SourceEvidencePanelProps> = ({
                     }}
                     className="px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 text-[11px] font-medium flex items-center space-x-1 transition-colors disabled:opacity-40"
                   >
-                    <Eye className="w-3 h-3" />
+                    {isYoutubeCite ? <Play className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
                     <span>
-                      {/\.(xlsx|xls|xlsm|xlsb|csv|tsv|ods)$/i.test(cite.documentName)
+                      {isSpreadsheetCite
                         ? `View Sheet ${cite.pageNumber}`
-                        : `View PDF Pg ${cite.pageNumber}`}
+                        : isYoutubeCite
+                          ? `Watch @ ${cite.figureNumber || `Seg ${cite.pageNumber}`}`
+                          : `View PDF Pg ${cite.pageNumber}`}
                     </span>
                   </button>
                 </div>

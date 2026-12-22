@@ -370,6 +370,17 @@ class PersistentStorage {
     return readJsonSafe<T | null>(file, null);
   }
 
+  saveYoutubePreviewCache(docId: string, preview: unknown) {
+    const dir = this.getCheckpointDir(docId);
+    fs.mkdirSync(dir, { recursive: true });
+    atomicWriteJson(path.join(dir, 'youtube-preview.json'), preview);
+  }
+
+  loadYoutubePreviewCache<T>(docId: string): T | null {
+    const file = path.join(this.getCheckpointDir(docId), 'youtube-preview.json');
+    return readJsonSafe<T | null>(file, null);
+  }
+
   saveDetectedRegionsCache(docId: string, regions: unknown) {
     const dir = this.getCheckpointDir(docId);
     fs.mkdirSync(dir, { recursive: true });

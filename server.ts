@@ -34,6 +34,10 @@ import {
   isSpreadsheetFilenameOrMime,
 } from './server/spreadsheetExtractor.js';
 import {
+  extractYouTubeDocument,
+  parseYouTubeUrl,
+} from './server/youtubeExtractor.js';
+import {
   deleteVectorsFromConfiguredStores,
   getVectorBackendStatuses,
 } from './server/vectorStore.js';
@@ -838,6 +842,31 @@ app.get('/api/documents/:id/spreadsheet', (req, res) => {
   return res.json({ success: true, preview });
 });
 
+// Return structured preview (embed URL, metadata, AI overview, timestamped transcript) for YouTube video links
+app.get('/api/documents/:id/youtube', async (req, res) => {
+  const doc = storage.getDocumentById(req.params.id);
+  if (!doc) {
+    return res.status(404).json({ success: false, error: 'Document not found' });
+  }
+  if (doc.fileKind !== 'youtube' && !doc.youtubeVideoId) {
+    return res.status(400).json({ success: false, error: 'Document is not a YouTube video' });
+  }
+  let preview = storage.loadYoutubePreviewCache(doc.id);
+  if (!preview && doc.sourceUrl) {
+    try {
+      const yt = await extractYouTubeDocument(doc.id, doc.sourceUrl);
+      preview = yt.preview;
+      storage.saveYoutubePreviewCache(doc.id, preview);
+    } catch (err) {
+      return res.status(500).json({
+        success: false,
+        error: err instanceof Error ? err.message : 'Failed to load YouTube preview',
+      });
+    }
+  }
+  return res.json({ success: true, preview });
+});
+
 // Securely serve extracted PNG images & lazily render page thumbnails on demand for text-only pages
 app.get('/api/assets/:docId/:fileName', async (req, res) => {
   const docId = path.basename(req.params.docId);
@@ -1188,6 +1217,123 @@ app.post('/api/documents/upload', (req, res) => {
       return res.status(500).json({ success: false, error: msg });
     }
   });
+});
+
+// Import a YouTube video URL for transcript, metadata, multimodal analysis & Hybrid RAG indexing
+app.post('/api/documents/import-youtube', async (req, res) => {
+  try {
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    const parsed = parseYouTubeUrl(rawUrl);
+    if (!parsed) {
+      return res.status(400).json({
+        success: false,
+        error: 'Please enter a valid YouTube link (e.g., https://youtu.be/... or https://www.youtube.com/watch?v=...).',
+      });
+    }
+
+    const sha256 = crypto.createHash('sha256').update(`youtube:${parsed.videoId}`).digest('hex');
+    const dup = storage.findDocumentBySha256(sha256);
+    if (dup) {
+      return res.status(409).json({
+        success: false,
+        error: `This YouTube video is already imported as "${dup.name}".`,
+        duplicates: [{ fileName: dup.name, existingDocId: dup.id, existingName: dup.name }],
+      });
+    }
+
+    // Quick oEmbed title lookup (bounded 2.5s) so the sidebar card displays the real video title immediately
+    let initialTitle = `YouTube Video (${parsed.videoId})`;
+    let initialAuthor = 'YouTube';
+    try {
+      const oeCtrl = new AbortController();
+      const oeTimer = setTimeout(() => oeCtrl.abort(), 2500);
+      try {
+        const oeRes = await fetch(
+          `https://www.youtube.com/oembed?url=${encodeURIComponent(parsed.canonicalUrl)}&format=json`,
+          { signal: oeCtrl.signal }
+        );
+        if (oeRes.ok) {
+          const oe = (await oeRes.json()) as { title?: string; author_name?: string };
+          if (oe.title) initialTitle = oe.title;
+          if (oe.author_name) initialAuthor = oe.author_name;
+        }
+      } finally {
+        clearTimeout(oeTimer);
+      }
+    } catch {
+      // Fallback to generic title until indexer finishes full extraction
+    }
+
+    const docId = `doc-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+    const storedFileName = `${docId}.yt.json`;
+    const descriptorPayload = Buffer.from(
+      JSON.stringify({ url: parsed.canonicalUrl, videoId: parsed.videoId, importedAt: new Date().toISOString() }),
+      'utf8'
+    );
+    storage.savePdfBuffer(storedFileName, descriptorPayload);
+
+    const newDoc: EngineeringDoc = {
+      id: docId,
+      name: initialTitle,
+      category: 'YouTube Videos & Lectures',
+      uploadDate: new Date().toISOString().split('T')[0],
+      createdAt: new Date().toISOString(),
+      size: 'YouTube',
+      sizeBytes: descriptorPayload.length,
+      pageCount: 1,
+      summary: `YouTube Video (${initialAuthor}): ${initialTitle}`,
+      sha256,
+      mimeType: 'application/vnd.apexeng.youtube+json',
+      storedFileName,
+      fileKind: 'youtube',
+      sourceUrl: parsed.canonicalUrl,
+      youtubeVideoId: parsed.videoId,
+      youtubeThumbnailUrl: parsed.thumbnailUrl,
+      documentCategoryType: 'youtube_video',
+      processingMode: 'fast',
+      status: 'queued',
+      statusMessage: 'YouTube link imported. Extracting captions, video insights & indexing...',
+      progress: 4,
+      textIndexed: false,
+      bm25Indexed: false,
+      multimodalStatus: 'pending',
+      chunkCount: 0,
+      textChunkCount: 0,
+      visualChunkCount: 0,
+      ocrChunkCount: 0,
+      visualAssetCount: 0,
+      visionAnalyzedCount: 0,
+      pageImagesGenerated: 0,
+      embeddedChunkCount: 0,
+      isScannedPdf: false,
+      ocrRequired: false,
+      ocrProcessed: false,
+    };
+
+    storage.upsertDocument(newDoc);
+    const waitForIndex = req.body?.sync === true || req.body?.sync === 'true' || req.query.sync === 'true';
+
+    if (waitForIndex) {
+      const indexedDoc = await processAndIndexDocument(docId, descriptorPayload);
+      return res.status(201).json({
+        success: true,
+        document: indexedDoc,
+        documents: [indexedDoc],
+      });
+    }
+
+    const job = jobManager.enqueue({ docId, mode: 'resume' });
+    return res.status(201).json({
+      success: true,
+      jobId: job.jobId,
+      jobIds: [job.jobId],
+      document: storage.getDocumentById(docId),
+      documents: [storage.getDocumentById(docId)],
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to import YouTube link';
+    return res.status(500).json({ success: false, error: msg });
+  }
 });
 
 // Reindex / Resume / Retry Failed Pages

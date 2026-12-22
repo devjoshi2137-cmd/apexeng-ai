@@ -918,6 +918,9 @@ export async function runHybridRAGQuery(params: {
   const hasSpreadsheetTargetDoc = targetDocs.some(
     (d) => d.fileKind === 'spreadsheet' || isSpreadsheetFilenameOrMime(d.storedFileName || d.name, d.mimeType)
   );
+  const hasYoutubeTargetDoc = targetDocs.some(
+    (d) => d.fileKind === 'youtube' || d.mimeType === 'application/vnd.apexeng.youtube+json' || Boolean(d.youtubeVideoId)
+  );
   const hasCommercialDocType = targetDocs.some((d) =>
     ['eway_bill', 'invoice', 'purchase_order', 'receipt', 'memo', 'bill_of_exchange', 'spreadsheet_ledger'].includes(
       d.documentCategoryType || ''
@@ -933,7 +936,7 @@ export async function runHybridRAGQuery(params: {
     qu.needsVisualEvidence = true;
     if (qu.intent === 'text') qu.intent = 'multimodal';
   }
-  if (hasSpreadsheetTargetDoc && !hasImageTargetDoc) {
+  if ((hasSpreadsheetTargetDoc || hasYoutubeTargetDoc) && !hasImageTargetDoc) {
     qu.needsVisualEvidence = false;
   }
   const quLatency = Date.now() - quStart;
@@ -1815,6 +1818,8 @@ export async function runHybridRAGQuery(params: {
       if (
         docMeta &&
         (docMeta.fileKind === 'spreadsheet' ||
+          docMeta.fileKind === 'youtube' ||
+          Boolean(docMeta.youtubeVideoId) ||
           isSpreadsheetFilenameOrMime(docMeta.storedFileName || docMeta.name, docMeta.mimeType))
       ) {
         continue;
@@ -2036,6 +2041,8 @@ RESPONSE CLARITY, GROUNDING & SEPARATION OF THEORY VS EQUATIONS:
   ### Detailed Concepts & Key Principles
   - Clear, distinct bullet points expanding definitions, boundary conditions, assumptions, physical behavior, and engineering implications found in the PDF evidence without repeating identical sentences.
   - For schematic diagrams, circuits, P&IDs, and flow diagrams: explicitly detail the visible components/designators, exact IC pin numbers, op-amp/comparator (-) vs (+) inputs, pin/port/pipe connections, junctions, switches/valves, signal or flow paths, and electrical or process ratings directly observed in the schematic evidence. When tracing dense or crossing-line schematics, distinguish connected T-junctions/dots from non-connected crossovers, verify literal net labels at wire endpoints (e.g., whether TXD routes to RX-I or TX-O), follow net/bus labels across quadrants, and trace every intermediate node or component in sequence.
+  - For Excel/spreadsheet or commercial queries, extract exact fields, line-item tables, parties, taxes, and totals.
+  - For **YouTube videos** ('YouTube Video Title:', 'AI Video Audio & Visual Analysis:', or timestamped 'Transcript:' passages), clearly explain every key topic, event, speaker point, technical/visual detail, and conclusion in the user's question language (translating Hindi or any other caption language clearly into natural English when asked in English, while preserving key quotes, names, numbers, and [MM:SS] timestamps). Cite the exact Page N corresponding to the matching timestamp segment cleanly like (Page 1).
   - Clearly label any brief bridging clarification that goes beyond verbatim evidence as "(General context)".
 - Put ALL relevant mathematical formulas/equations in the dedicated structured "equations" array (separate from theory prose! For circuit schematics showing voltage dividers, linear regulator feedback networks like LM1117, comparator trip thresholds, or resistor current limits, ALWAYS derive and include the governing circuit equations & evaluated thresholds using the schematic's exact component designators and values. Only return "equations": [] for purely qualitative/non-quantitative questions):
   - "name": concise equation name or number (e.g., "Fourier's Law of Heat Conduction (1.8)")
@@ -2088,15 +2095,18 @@ STRICT GROUNDING RULES:
         docMeta?.fileKind === 'spreadsheet' ||
           isSpreadsheetFilenameOrMime(docMeta?.storedFileName || c.chunk.docName, docMeta?.mimeType)
       );
+      const isYoutubeCite = Boolean(docMeta?.fileKind === 'youtube' || Boolean(docMeta?.youtubeVideoId));
       return {
         docId: c.chunk.docId,
         documentName: c.chunk.docName,
         pageNumber: c.chunk.pageNumber,
         sectionOrPage: isSpreadsheetCite
           ? `Sheet ${c.chunk.pageNumber}`
-          : c.chunk.pageEnd > c.chunk.pageNumber
-            ? `Pages ${c.chunk.pageNumber}-${c.chunk.pageEnd}`
-            : `Page ${c.chunk.pageNumber}`,
+          : isYoutubeCite
+            ? `Segment ${c.chunk.pageNumber}${c.chunk.figureNumber ? ` (${c.chunk.figureNumber})` : ''}`
+            : c.chunk.pageEnd > c.chunk.pageNumber
+              ? `Pages ${c.chunk.pageNumber}-${c.chunk.pageEnd}`
+              : `Page ${c.chunk.pageNumber}`,
         sectionTitle: c.chunk.sectionTitle,
         figureNumber: asset?.figureNumber || c.chunk.figureNumber,
         contentType: c.chunk.contentType,
@@ -2113,7 +2123,9 @@ STRICT GROUNDING RULES:
           : c.chunk.thumbUrl,
         pageThumbUrl: isSpreadsheetCite
           ? undefined
-          : `/api/assets/${encodeURIComponent(c.chunk.docId)}/page-${c.chunk.pageNumber}-thumb.png`,
+          : isYoutubeCite
+            ? docMeta?.youtubeThumbnailUrl || c.chunk.thumbUrl
+            : `/api/assets/${encodeURIComponent(c.chunk.docId)}/page-${c.chunk.pageNumber}-thumb.png`,
         bbox: asset?.bbox || c.chunk.bbox,
         relevanceScore: Number(
           (
@@ -2551,12 +2563,19 @@ STRICT GROUNDING RULES:
         matchedDoc?.fileKind === 'spreadsheet' ||
           isSpreadsheetFilenameOrMime(matchedDoc?.storedFileName || matchedDoc?.name || cite.documentName, matchedDoc?.mimeType)
       );
+      const isYoutubeCite = Boolean(matchedDoc?.fileKind === 'youtube' || Boolean(matchedDoc?.youtubeVideoId));
 
       validCitations.push({
         docId,
         documentName: matchedDoc?.name || matchedCandidate?.chunk.docName || cite.documentName,
         pageNumber,
-        sectionOrPage: cite.sectionOrPage || (isSpreadsheetCite ? `Sheet ${pageNumber}` : `Page ${pageNumber}`),
+        sectionOrPage:
+          cite.sectionOrPage ||
+          (isSpreadsheetCite
+            ? `Sheet ${pageNumber}`
+            : isYoutubeCite
+              ? `Segment ${pageNumber}`
+              : `Page ${pageNumber}`),
         sectionTitle: matchedCandidate?.chunk.sectionTitle || cite.sectionTitle,
         figureNumber: asset?.figureNumber || matchedCandidate?.chunk.figureNumber || cite.figureNumber,
         contentType,
@@ -2573,7 +2592,9 @@ STRICT GROUNDING RULES:
           : matchedCandidate?.chunk.thumbUrl,
         pageThumbUrl: isSpreadsheetCite
           ? undefined
-          : `/api/assets/${encodeURIComponent(docId)}/page-${pageNumber}-thumb.png`,
+          : isYoutubeCite
+            ? matchedDoc?.youtubeThumbnailUrl || matchedCandidate?.chunk.thumbUrl
+            : `/api/assets/${encodeURIComponent(docId)}/page-${pageNumber}-thumb.png`,
         bbox,
         relevanceScore:
           matchedCandidate?.rerankScore ??

@@ -42,6 +42,7 @@ import {
   extractSpreadsheetDocument,
   isSpreadsheetFilenameOrMime,
 } from './spreadsheetExtractor.js';
+import { extractYouTubeDocument } from './youtubeExtractor.js';
 
 export type { IndexingMode };
 
@@ -478,9 +479,15 @@ export async function processAndIndexDocument(
     existing.fileKind === 'spreadsheet' ||
       isSpreadsheetFilenameOrMime(existing.storedFileName || existing.name, existing.mimeType)
   );
+  const isYoutubeDoc = Boolean(
+    existing.fileKind === 'youtube' ||
+      existing.mimeType === 'application/vnd.apexeng.youtube+json' ||
+      Boolean(existing.youtubeVideoId)
+  );
 
   const shouldRunVisualPhase = () =>
     !isSpreadsheetDoc &&
+    !isYoutubeDoc &&
     (isImageDoc ||
       (pCfg.enableVisualDetection &&
         (pCfg.processingMode !== 'fast' ||
@@ -875,6 +882,69 @@ export async function processAndIndexDocument(
             pageCount: ss.sheetCount,
             chunkCount: textChunks.length,
             textChunkCount: textChunks.length,
+          }
+        );
+      }
+      metrics.totalPages = cp.pageCount;
+      metrics.processedPages = cp.pageCount;
+      metrics.pagesRemaining = 0;
+    } else if (isYoutubeDoc) {
+      checkCancel();
+      if (!cp.extractionDone || !cp.textChunkingDone || textChunks.length === 0) {
+        const t0 = Date.now();
+        let targetUrl = existing.sourceUrl || '';
+        if (!targetUrl && pdfBuffer.length > 0) {
+          try {
+            const parsedJson = JSON.parse(pdfBuffer.toString('utf8')) as { url?: string };
+            if (parsedJson.url) targetUrl = parsedJson.url;
+          } catch {
+            // ignore
+          }
+        }
+        syncProgress(
+          'extracting',
+          'extracting_text',
+          10,
+          `Extracting YouTube metadata, timestamped captions & AI video analysis...`,
+          { error: undefined, lastErrorDetails: undefined, ocrRequired: false, multimodalStatus: 'processing' }
+        );
+        const yt = await extractYouTubeDocument(docId, targetUrl, {
+          chunkSizeTokens: pCfg.chunkSizeTokens,
+        });
+        extractedPages = yt.extractedPages;
+        textChunks = yt.chunks;
+        cp.extractionDone = true;
+        cp.pageCount = yt.extractedPages.length;
+        cp.isScannedPdf = false;
+        cp.textChunkingDone = true;
+        cp.classificationDone = true;
+        cp.visionStageDone = true;
+        cp.multimodalComplete = true;
+        cp.timingsMs.textExtraction = Date.now() - t0;
+        cp.timingsMs.textChunking = Date.now() - t0;
+
+        storage.saveYoutubePreviewCache(docId, yt.preview);
+        storage.saveExtractedPagesCache(docId, yt.extractedPages);
+        storage.replaceDocumentChunks(docId, textChunks);
+        storage.saveCheckpoint(docId, cp);
+        syncProgress(
+          'chunking',
+          'chunking_content',
+          24,
+          `Extracted YouTube video "${yt.title}" (${yt.preview.segments.length} timestamped segments).`,
+          {
+            name: yt.title,
+            fileKind: 'youtube',
+            sourceUrl: yt.parsed.canonicalUrl,
+            youtubeVideoId: yt.parsed.videoId,
+            youtubeThumbnailUrl: yt.parsed.thumbnailUrl,
+            durationSeconds: yt.durationSeconds,
+            documentCategoryType: 'youtube_video',
+            summary: `YouTube Video (${yt.author}): ${yt.title}`,
+            pageCount: yt.extractedPages.length,
+            chunkCount: textChunks.length,
+            textChunkCount: textChunks.length,
+            multimodalStatus: yt.preview.aiOverview ? 'completed' : 'skipped',
           }
         );
       }

@@ -74,6 +74,15 @@ export function isFrontMatterOrMetadataText(text: string, pageNumber?: number): 
     return true;
   }
 
+  // Never misclassify commercial/financial documents (invoices, e-way bills, POs, receipts, memos, bills of exchange) as textbook front matter
+  if (
+    /\b(?:e-?way\s*bill|ewb\s*no|tax\s*invoice|invoice\s*(?:no|number|#)|purchase\s*order|p\.?\s*o\.?\s*(?:no|number)|payment\s*receipt|receipt\s*(?:no|number|#)|credit\s*memo|debit\s*memo|memorandum|bill\s+of\s+exchange|gstin|hsn|drawer|drawee|payee|cgst|sgst|igst|grand\s*total)\b/i.test(
+      lower
+    )
+  ) {
+    return false;
+  }
+
   // Title-only cover page on early pages
   if (
     pageNumber &&

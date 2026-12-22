@@ -359,6 +359,17 @@ class PersistentStorage {
     return readJsonSafe<T | null>(file, null);
   }
 
+  saveSpreadsheetPreviewCache(docId: string, preview: unknown) {
+    const dir = this.getCheckpointDir(docId);
+    fs.mkdirSync(dir, { recursive: true });
+    atomicWriteJson(path.join(dir, 'spreadsheet-preview.json'), preview);
+  }
+
+  loadSpreadsheetPreviewCache<T>(docId: string): T | null {
+    const file = path.join(this.getCheckpointDir(docId), 'spreadsheet-preview.json');
+    return readJsonSafe<T | null>(file, null);
+  }
+
   saveDetectedRegionsCache(docId: string, regions: unknown) {
     const dir = this.getCheckpointDir(docId);
     fs.mkdirSync(dir, { recursive: true });

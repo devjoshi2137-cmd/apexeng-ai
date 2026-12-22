@@ -7,6 +7,7 @@ import { generateQueryEmbedding, getGeminiClient } from './embeddings.js';
 import { PINECONE_INFERENCE_EMBED_MODEL, pineconeStore } from './pinecone.js';
 import { selectActiveVectorStore } from './vectorStore.js';
 import { storage } from './storage.js';
+import { isSpreadsheetFilenameOrMime } from './spreadsheetExtractor.js';
 import { runGoogleWebResearch } from './webSearch.js';
 import type {
   BM25Candidate,
@@ -79,7 +80,7 @@ function analyzeQueryIntent(
   wantsIndex: boolean;
   wantsEquations: boolean;
 } {
-  const pageMatches = Array.from(query.matchAll(/\b(?:page|pg\.?|p\.)\s*(\d+)\b/gi))
+  const pageMatches = Array.from(query.matchAll(/\b(?:page|pg\.?|p\.|sheet|tab)\s*(\d+)\b/gi))
     .map((m) => parseInt(m[1], 10))
     .filter((n) => Number.isFinite(n) && n > 0);
 
@@ -89,7 +90,9 @@ function analyzeQueryIntent(
 
   const lower = query.toLowerCase();
   const asksGraph = /\b(graph|chart|plot|curve|axis|axes|trend|slope)\b/i.test(lower);
-  const asksTable = /\b(table|tabular|row|column|schedule|matrix)\b/i.test(lower);
+  const asksTable = /\b(table|tabular|row|column|schedule|matrix|excel|spreadsheet|sheet|workbook|line items?|e-?way\s*bill|ewb|invoice|purchase\s*order|p\.?\s*o\.?|receipt|memo|bill\s+of\s+exchange|gstin|hsn)\b/i.test(
+    lower
+  );
   const asksVisual =
     /\b(diagram|figure|fig\.?|image|illustration|drawing|schematic|circuit|flowchart|block diagram|architecture|visual|shown|arrows?|flow path|components? in|wiring|pinout|pins?|terminal|node|loop|bypass|valve|pump|resistor|capacitor|inductor|diode|transistor|mosfet|op-amp|relay|breaker|bus|topology|p&id|trace|connects|connected)\b/i.test(
       lower
@@ -174,6 +177,27 @@ function analyzeQueryIntent(
   }
   if (wantsEquations && /\bheat\s+transfer\b/i.test(lower)) {
     expansions.push('Fourier law Newton cooling Stefan-Boltzmann heat flux thermal conductivity heat transfer coefficient');
+  }
+  if (/\b(?:e-?way\s*bill|ewb|invoice|purchase\s*order|receipt|memo|bill\s+of\s+exchange|excel|spreadsheet)\b/i.test(lower)) {
+    if (/\be-?way\s*bill|ewb\b/i.test(lower)) {
+      technicalSubject = 'E-Way Bill & GST Transport Record';
+      expansions.push('ewb no valid upto gstin transporter vehicle distance hsn taxable value cgst sgst igst');
+    } else if (/\bbill\s+of\s+exchange\b/i.test(lower)) {
+      technicalSubject = 'Bill of Exchange / Negotiable Draft';
+      expansions.push('drawer drawee acceptor payee tenor usance maturity due date amount principal stamp');
+    } else if (/\bpurchase\s*order|\bpo\b/i.test(lower)) {
+      technicalSubject = 'Purchase Order (PO)';
+      expansions.push('po number vendor supplier buyer ship to quantity unit rate total delivery terms');
+    } else if (/\binvoice\b/i.test(lower)) {
+      technicalSubject = 'Tax / Commercial Invoice';
+      expansions.push('invoice no date buyer seller gstin hsn sac qty rate subtotal cgst sgst igst grand total');
+    } else if (/\breceipt\b/i.test(lower)) {
+      technicalSubject = 'Payment Receipt';
+      expansions.push('receipt no date received from payment mode utr transaction id amount paid balance');
+    } else if (/\bmemo\b/i.test(lower)) {
+      technicalSubject = 'Credit / Debit / Office Memo';
+      expansions.push('memo no credit debit original invoice reference reason adjustment amount');
+    }
   }
 
   const expandedParts = [query.trim()];
@@ -888,9 +912,26 @@ export async function runHybridRAGQuery(params: {
       d.mimeType?.startsWith('image/') ||
       /\.(png|jpe?g|webp|bmp|gif)$/i.test(d.storedFileName || d.name)
   );
+  const hasSpreadsheetTargetDoc = targetDocs.some(
+    (d) => d.fileKind === 'spreadsheet' || isSpreadsheetFilenameOrMime(d.storedFileName || d.name, d.mimeType)
+  );
+  const hasCommercialDocType = targetDocs.some((d) =>
+    ['eway_bill', 'invoice', 'purchase_order', 'receipt', 'memo', 'bill_of_exchange', 'spreadsheet_ledger'].includes(
+      d.documentCategoryType || ''
+    )
+  );
+  const isCommercialDomain =
+    hasSpreadsheetTargetDoc ||
+    hasCommercialDocType ||
+    /\b(e-?way\s*bill|ewb|invoice|purchase\s*order|receipt|credit\s*memo|debit\s*memo|bill\s+of\s+exchange|gstin|hsn|drawer|drawee|payee|excel|spreadsheet)\b/i.test(
+      params.prompt
+    );
   if (hasImageTargetDoc) {
     qu.needsVisualEvidence = true;
     if (qu.intent === 'text') qu.intent = 'multimodal';
+  }
+  if (hasSpreadsheetTargetDoc && !hasImageTargetDoc) {
+    qu.needsVisualEvidence = false;
   }
   const quLatency = Date.now() - quStart;
 
@@ -1763,6 +1804,14 @@ export async function runHybridRAGQuery(params: {
   if (attachedImages.length < 3 && (qu.needsVisualEvidence || hasImageTargetDoc)) {
     for (const c of selectedCandidates) {
       if (attachedImages.length >= 4) break;
+      const docMeta = targetDocs.find((d) => d.id === c.chunk.docId);
+      if (
+        docMeta &&
+        (docMeta.fileKind === 'spreadsheet' ||
+          isSpreadsheetFilenameOrMime(docMeta.storedFileName || docMeta.name, docMeta.mimeType))
+      ) {
+        continue;
+      }
       const pageKey = `${c.chunk.docId}:page-${c.chunk.pageNumber}`;
       if (seenImageKeys.has(pageKey)) continue;
       const pageFileName = `page-${c.chunk.pageNumber}.png`;
@@ -1936,7 +1985,33 @@ ${bodyText}`;
           .join('\n')}\n`
       : '';
 
-  const systemInstruction = `You are ApexEng AI, a senior engineering document intelligence and RAG architect assistant.
+  const systemInstruction = isCommercialDomain
+    ? `You are ApexEng AI, a senior engineering, commercial, financial, and spreadsheet document intelligence assistant.
+Query Mode: ${params.queryMode || 'Comprehensive Answer'}
+Detected Subject: ${qu.technicalSubject}
+
+COMMERCIAL, EXCEL & STRUCTURED DOCUMENT EXTRACTION RULES:
+- Answer thoroughly and directly using ONLY the retrieved spreadsheet/document EVIDENCE passages (and any attached document/scan images).
+- Handle Excel sheets, CSVs, E-Way Bills, Tax/Commercial Invoices, Purchase Orders (POs), Payment Receipts, Credit/Debit/Office Memos, and Bills of Exchange accurately.
+- Structure "answer" cleanly in Markdown:
+  ## Document Summary & Key Extracted Details
+  (Direct summary answering "${params.prompt}" with exact document numbers, parties, GSTIN/Tax IDs, dates, validity/maturity dates, transport/vehicle info, totals, and references cited cleanly like (Page 1) where Page N corresponds to PDF page N or Excel Sheet N.)
+
+  ### Structured Line Items & Breakdown
+  - When tabular rows or line items exist in EVIDENCE, ALWAYS present a clean Markdown table (\`| Col1 | Col2 | ... |\`) with exact quantities, HSN/SAC codes, unit rates, taxes (CGST/SGST/IGST/VAT), discounts, and amounts.
+  - For **Bills of Exchange**: explicitly extract Drawer, Drawee, Acceptor, Payee, Bill/Draft No., Date of Drawing, Tenor/Usance, Maturity/Due Date, Principal Amount (figures & words), Currency, and Payable At.
+  - For **E-Way Bills**: explicitly extract EWB No., Generated/Valid Upto timestamps, Supply Type, Document No./Date, Supplier & Recipient GSTIN, Dispatch & Delivery places, Mode, Transporter ID, Vehicle No., Distance (km), HSN, Taxable Value, Tax breakup, and Total Value.
+  - For **Invoices / Purchase Orders / Receipts / Memos**: explicitly list Invoice/PO/Receipt/Memo No., Date, Vendor/Seller & Buyer/Recipient details, Payment Mode/Terms/UTR, Adjustment Reason (Memos), Subtotal, Taxes, Grand Total, and Balance Due.
+- Put any calculated totals, tax formulas, GST percentages, or balance checks in "equations" ONLY if a mathematical formula/calculation adds clarity; otherwise return "equations": []. NEVER wrap currency values like ₹1,250.00 or $1,250.00 inside $...$ LaTeX delimiters — write currency plainly as "$1,250.00" or "₹1,250.00" or "USD 1,250.00".
+- Extract key document identifiers, parties, dates, tax amounts, and totals into "keyParameters" (e.g., "Invoice No.", "E-Way Bill No.", "GSTIN", "Grand Total", "Drawer", "Due Date").
+- Provide 2-3 useful, actionable "suggestedFollowUps".
+- Leave "visualLimitations" empty ("") unless a scanned bill/receipt/sheet is genuinely cropped or illegible.
+
+STRICT GROUNDING RULES:
+1. Answer EXCLUSIVELY from retrieved EVIDENCE passages and attached images. Never fabricate numbers, GSTINs, totals, dates, or citations.
+2. If the evidence does NOT contain sufficient information, state verbatim: "The uploaded documents do not contain sufficient evidence to answer this question.", set "informationFound": false, and keep "confidenceScore" <= 0.25.
+3. Every citation MUST use a real DOC_ID, DOCUMENT, PAGE_NUMBER, SECTION_TITLE, and CHUNK_ID from the provided EVIDENCE (keep citation "excerpt" concise, <= 120 characters).`
+    : `You are ApexEng AI, a senior engineering document intelligence and RAG architect assistant.
 Query Mode: ${params.queryMode || 'Comprehensive Answer'}
 Detected Technical Subject: ${qu.technicalSubject}
 
@@ -1960,6 +2035,8 @@ RESPONSE CLARITY, GROUNDING & SEPARATION OF THEORY VS EQUATIONS:
 - Provide 2-3 useful, domain-specific "suggestedFollowUps".
 - Use clean inline LaTeX delimiters ($...$) whenever writing mathematical symbols or derivatives inside prose (e.g., $\\partial T / \\partial t$, $\\Delta T$, $R_t$). NEVER use raw TeX box positioning macros like \\rlap, \\llap, \\raise, \\lower, or \\kern (use standard KaTeX like \\ll, \\gg, \\approx, \\le, \\ge, \\neq, \\mathrm{Bi}, T_{\\infty}).
 - Leave "visualLimitations" empty ("") unless a requested diagram or label is genuinely blurry, cropped, missing, or illegible. Never put positive figure descriptions into "visualLimitations".
+
+- Keep "answer" clearly structured and grounded. If any uploaded document is an invoice, e-way bill, purchase order, receipt, memo, bill of exchange, or Excel spreadsheet, extract its structured fields, parties, dates, line items (Markdown tables), and totals faithfully.
 
 STRICT GROUNDING RULES:
 1. Answer EXCLUSIVELY from retrieved EVIDENCE passages and attached images. Never fabricate facts, equations, units, figure numbers, or citations.
@@ -1995,12 +2072,18 @@ STRICT GROUNDING RULES:
       const asset: VisualAsset | undefined = c.chunk.imageId
         ? storage.getVisualAssetById(c.chunk.imageId)
         : undefined;
+      const docMeta = targetDocs.find((d) => d.id === c.chunk.docId);
+      const isSpreadsheetCite = Boolean(
+        docMeta?.fileKind === 'spreadsheet' ||
+          isSpreadsheetFilenameOrMime(docMeta?.storedFileName || c.chunk.docName, docMeta?.mimeType)
+      );
       return {
         docId: c.chunk.docId,
         documentName: c.chunk.docName,
         pageNumber: c.chunk.pageNumber,
-        sectionOrPage:
-          c.chunk.pageEnd > c.chunk.pageNumber
+        sectionOrPage: isSpreadsheetCite
+          ? `Sheet ${c.chunk.pageNumber}`
+          : c.chunk.pageEnd > c.chunk.pageNumber
             ? `Pages ${c.chunk.pageNumber}-${c.chunk.pageEnd}`
             : `Page ${c.chunk.pageNumber}`,
         sectionTitle: c.chunk.sectionTitle,
@@ -2017,7 +2100,9 @@ STRICT GROUNDING RULES:
         thumbUrl: asset
           ? `/api/assets/${encodeURIComponent(c.chunk.docId)}/${encodeURIComponent(asset.thumbFileName)}`
           : c.chunk.thumbUrl,
-        pageThumbUrl: `/api/assets/${encodeURIComponent(c.chunk.docId)}/page-${c.chunk.pageNumber}-thumb.png`,
+        pageThumbUrl: isSpreadsheetCite
+          ? undefined
+          : `/api/assets/${encodeURIComponent(c.chunk.docId)}/page-${c.chunk.pageNumber}-thumb.png`,
         bbox: asset?.bbox || c.chunk.bbox,
         relevanceScore: Number(
           (
@@ -2037,9 +2122,8 @@ STRICT GROUNDING RULES:
     stripPdfRunningHeaders(raw)
       .replace(/[\u20d0-\u20ff\u2500-\u257f\uf000-\uf8ff]+/g, ' ')
       .replace(/([a-z])-\s+([a-z])/g, '$1$2')
-      .replace(/-\s+/g, '')
       .replace(/\.{4,}/g, ' ')
-      .replace(/\|/g, ' ')
+      .replace(isCommercialDomain ? /[ \t]+/g : /\|/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
 
@@ -2452,11 +2536,16 @@ STRICT GROUNDING RULES:
       const bbox: NormalizedBoundingBox | undefined =
         asset?.bbox || matchedCandidate?.chunk.bbox;
 
+      const isSpreadsheetCite = Boolean(
+        matchedDoc?.fileKind === 'spreadsheet' ||
+          isSpreadsheetFilenameOrMime(matchedDoc?.storedFileName || matchedDoc?.name || cite.documentName, matchedDoc?.mimeType)
+      );
+
       validCitations.push({
         docId,
         documentName: matchedDoc?.name || matchedCandidate?.chunk.docName || cite.documentName,
         pageNumber,
-        sectionOrPage: cite.sectionOrPage || `Page ${pageNumber}`,
+        sectionOrPage: cite.sectionOrPage || (isSpreadsheetCite ? `Sheet ${pageNumber}` : `Page ${pageNumber}`),
         sectionTitle: matchedCandidate?.chunk.sectionTitle || cite.sectionTitle,
         figureNumber: asset?.figureNumber || matchedCandidate?.chunk.figureNumber || cite.figureNumber,
         contentType,
@@ -2471,7 +2560,9 @@ STRICT GROUNDING RULES:
         thumbUrl: asset
           ? `/api/assets/${encodeURIComponent(docId)}/${encodeURIComponent(asset.thumbFileName)}`
           : matchedCandidate?.chunk.thumbUrl,
-        pageThumbUrl: `/api/assets/${encodeURIComponent(docId)}/page-${pageNumber}-thumb.png`,
+        pageThumbUrl: isSpreadsheetCite
+          ? undefined
+          : `/api/assets/${encodeURIComponent(docId)}/page-${pageNumber}-thumb.png`,
         bbox,
         relevanceScore:
           matchedCandidate?.rerankScore ??

@@ -85,7 +85,7 @@ export const SourceEvidencePanel: React.FC<SourceEvidencePanelProps> = ({
       <div className="flex items-center justify-between">
         <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400 flex items-center space-x-1.5">
           <BookOpen className="w-3.5 h-3.5" />
-          <span>Source Evidence ({citations.length}) — Click to inspect exact PDF page</span>
+          <span>Source Evidence ({citations.length}) — Click to inspect exact source</span>
         </span>
       </div>
 
@@ -107,8 +107,8 @@ export const SourceEvidencePanel: React.FC<SourceEvidencePanelProps> = ({
               className="rounded-xl glass-subcard p-3 flex flex-col justify-between gap-2.5 group"
             >
               <div className="flex items-start gap-3">
-                {/* Thumbnail / PDF Page Preview */}
-                {previewThumb && (
+                {/* Thumbnail / PDF Page Preview or Spreadsheet Sheet Icon */}
+                {previewThumb ? (
                   <div
                     onClick={() => {
                       if (fullImage) {
@@ -134,7 +134,12 @@ export const SourceEvidencePanel: React.FC<SourceEvidencePanelProps> = ({
                       <Maximize2 className="w-2.5 h-2.5" />
                     </span>
                   </div>
-                )}
+                ) : cite.contentType === 'table' || /\.(xlsx|xls|xlsm|xlsb|csv|tsv|ods)$/i.test(cite.documentName) ? (
+                  <div className="w-14 h-16 rounded-lg border border-emerald-500/30 bg-emerald-500/10 flex flex-col items-center justify-center shrink-0 text-emerald-300">
+                    <Table2 className="w-5 h-5" />
+                    <span className="text-[9px] font-semibold mt-1">Sheet {cite.pageNumber}</span>
+                  </div>
+                ) : null}
 
                 <div className="min-w-0 flex-1 space-y-1.5">
                   <div className="flex flex-wrap items-center justify-between gap-1.5">
@@ -151,9 +156,11 @@ export const SourceEvidencePanel: React.FC<SourceEvidencePanelProps> = ({
                       {cite.documentName}
                     </div>
                     <div className="text-[11px] text-amber-400 font-medium">
-                      Page {cite.pageNumber}
+                      {/\.(xlsx|xls|xlsm|xlsb|csv|tsv|ods)$/i.test(cite.documentName)
+                        ? `Sheet ${cite.pageNumber}`
+                        : `Page ${cite.pageNumber}`}
                       {cite.sectionTitle ? ` • ${cite.sectionTitle}` : ''}
-                      {cite.figureNumber ? ` • ${cite.figureNumber}` : ''}
+                      {cite.figureNumber && !cite.sectionTitle?.includes(cite.figureNumber) ? ` • ${cite.figureNumber}` : ''}
                     </div>
                   </div>
 
@@ -208,7 +215,11 @@ export const SourceEvidencePanel: React.FC<SourceEvidencePanelProps> = ({
                     className="px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 text-[11px] font-medium flex items-center space-x-1 transition-colors disabled:opacity-40"
                   >
                     <Eye className="w-3 h-3" />
-                    <span>View PDF Pg {cite.pageNumber}</span>
+                    <span>
+                      {/\.(xlsx|xls|xlsm|xlsb|csv|tsv|ods)$/i.test(cite.documentName)
+                        ? `View Sheet ${cite.pageNumber}`
+                        : `View PDF Pg ${cite.pageNumber}`}
+                    </span>
                   </button>
                 </div>
               </div>

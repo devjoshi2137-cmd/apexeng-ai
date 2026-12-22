@@ -37,6 +37,11 @@ import type {
   VisualAsset,
 } from './types.js';
 import { analyzeVisualAssetWithGemini } from './vision.js';
+import {
+  detectCommercialDocumentProfile,
+  extractSpreadsheetDocument,
+  isSpreadsheetFilenameOrMime,
+} from './spreadsheetExtractor.js';
 
 export type { IndexingMode };
 
@@ -469,15 +474,20 @@ export async function processAndIndexDocument(
     existing.mimeType?.startsWith('image/') ||
       /\.(png|jpe?g|webp|bmp|gif)$/i.test(existing.storedFileName || existing.name)
   );
+  const isSpreadsheetDoc = Boolean(
+    existing.fileKind === 'spreadsheet' ||
+      isSpreadsheetFilenameOrMime(existing.storedFileName || existing.name, existing.mimeType)
+  );
 
   const shouldRunVisualPhase = () =>
-    isImageDoc ||
-    (pCfg.enableVisualDetection &&
-      (pCfg.processingMode !== 'fast' ||
-        cp.isScannedPdf ||
-        (cp.pageCount > 0 && cp.pageCount <= 15) ||
-        mode === 'retry_vision' ||
-        mode === 'retry_failed_pages'));
+    !isSpreadsheetDoc &&
+    (isImageDoc ||
+      (pCfg.enableVisualDetection &&
+        (pCfg.processingMode !== 'fast' ||
+          cp.isScannedPdf ||
+          (cp.pageCount > 0 && cp.pageCount <= 15) ||
+          mode === 'retry_vision' ||
+          mode === 'retry_failed_pages')));
 
   const syncProgress = (
     status: DocumentStatus,
@@ -814,100 +824,165 @@ export async function processAndIndexDocument(
     }
 
     // =========================================================================
-    // PHASE A (TEXT-FIRST FAST PATH): EXTRACT TEXT -> CHUNKS -> BM25 -> EMBEDDINGS -> QDRANT
+    // PHASE A (TEXT-FIRST / SPREADSHEET PATH): EXTRACT -> CHUNKS -> BM25 -> EMBEDDINGS -> VECTOR DB
     // =========================================================================
 
-    // A1. Fast Text-Only Extraction (skips operator-list scan and skips reloading on resume when text chunking is already complete!)
-    const needExtractedPages = !cp.textChunkingDone || shouldRunVisualPhase();
-    let extractedPages: ExtractedPage[] | null =
-      needExtractedPages && cp.extractionDone
-        ? storage.loadExtractedPagesCache<ExtractedPage[]>(docId)
-        : null;
-
-    if (needExtractedPages && (!extractedPages || !cp.extractionDone)) {
-      const t0 = Date.now();
-      syncProgress(
-        'extracting',
-        'extracting_text',
-        3,
-        'Phase 1/2 (Text-First): Extracting text and page metadata...',
-        { error: undefined, lastErrorDetails: undefined, ocrRequired: false, multimodalStatus: 'pending' }
-      );
-
-      const extraction = await extractPdfText(pdfBuffer, {
-        skipOperatorScan: true,
-        shouldCancel: options?.shouldCancel,
-        onProgress: (processed, total) => {
-          metrics.totalPages = total;
-          metrics.processedPages = processed;
-          metrics.pagesRemaining = Math.max(0, total - processed);
-          const pct = 3 + (processed / Math.max(1, total)) * 17;
-          syncProgress(
-            'extracting',
-            'extracting_text',
-            pct,
-            `Extracting text: page ${processed} / ${total}...`,
-            { pageCount: total }
-          );
-        },
-      });
-
-      extractedPages = extraction.pages;
-      cp.extractionDone = true;
-      cp.pageCount = extraction.pageCount;
-      cp.pdfMetadata = extraction.metadata;
-      cp.isScannedPdf = extraction.ocrRequired;
-      cp.timingsMs.textExtraction = Date.now() - t0;
-
-      // Avoid writing a 15-25 MB line-bbox JSON cache during Fast Indexing on huge digital books (saves event-loop time);
-      // smaller PDFs and visual/scanned runs persist it immediately.
-      if (shouldRunVisualPhase() || extraction.pageCount <= 120) {
-        storage.saveExtractedPagesCache(docId, extractedPages);
-      }
-      storage.saveCheckpoint(docId, cp);
-    }
-
-    metrics.totalPages = cp.pageCount;
-    metrics.processedPages = cp.pageCount;
-    metrics.pagesRemaining = 0;
-
-    // A2. Text Chunking (overlapping 800-1000 tokens)
-    checkCancel();
+    let extractedPages: ExtractedPage[] | null = null;
     let textChunks: DocumentChunk[] = storage
       .getChunks([docId])
       .filter((c) => c.contentType === 'text' || c.contentType === 'table' || c.contentType === 'figure_caption');
 
-    if (!cp.textChunkingDone || (textChunks.length === 0 && !cp.isScannedPdf)) {
-      const tChunk = Date.now();
-      syncProgress(
-        'chunking',
-        'chunking_content',
-        22,
-        `Chunking ${cp.pageCount} pages into overlapping technical segments...`,
-        { pageCount: cp.pageCount, pdfMetadata: cp.pdfMetadata, isScannedPdf: cp.isScannedPdf }
-      );
+    if (isSpreadsheetDoc) {
+      checkCancel();
+      if (!cp.extractionDone || !cp.textChunkingDone || textChunks.length === 0) {
+        const t0 = Date.now();
+        syncProgress(
+          'extracting',
+          'extracting_text',
+          8,
+          `Parsing Excel / CSV sheets and detecting structured document fields in "${existing.name}"...`,
+          { error: undefined, lastErrorDetails: undefined, ocrRequired: false, multimodalStatus: 'skipped' }
+        );
+        const ss = extractSpreadsheetDocument(docId, existing.name, pdfBuffer, {
+          chunkSizeTokens: pCfg.chunkSizeTokens,
+        });
+        extractedPages = ss.extractedPages;
+        textChunks = ss.chunks;
+        cp.extractionDone = true;
+        cp.pageCount = ss.sheetCount;
+        cp.isScannedPdf = false;
+        cp.textChunkingDone = true;
+        cp.classificationDone = true;
+        cp.visionStageDone = true;
+        cp.multimodalComplete = true;
+        cp.timingsMs.textExtraction = Date.now() - t0;
+        cp.timingsMs.textChunking = Date.now() - t0;
 
-      textChunks = pCfg.enableTextExtraction && extractedPages
-        ? chunkExtractedPages(docId, existing.name, extractedPages, {
-            chunkSizeTokens: pCfg.chunkSizeTokens,
-            chunkOverlapTokens: pCfg.chunkOverlapTokens,
-          })
-        : [];
+        storage.saveSpreadsheetPreviewCache(docId, ss.preview);
+        storage.saveExtractedPagesCache(docId, ss.extractedPages);
+        storage.replaceDocumentChunks(docId, textChunks);
+        storage.saveCheckpoint(docId, cp);
+        syncProgress(
+          'chunking',
+          'chunking_content',
+          22,
+          `Extracted ${ss.sheetCount} sheet(s) (${ss.primaryDocTypeLabel}, ${textChunks.length} searchable table segments).`,
+          {
+            fileKind: 'spreadsheet',
+            documentCategoryType: ss.primaryDocType,
+            sheetNames: ss.sheetNames,
+            sheetCount: ss.sheetCount,
+            pageCount: ss.sheetCount,
+            chunkCount: textChunks.length,
+            textChunkCount: textChunks.length,
+          }
+        );
+      }
+      metrics.totalPages = cp.pageCount;
+      metrics.processedPages = cp.pageCount;
+      metrics.pagesRemaining = 0;
+    } else {
+      // A1. Fast Text-Only PDF Extraction (skips operator-list scan and skips reloading on resume when text chunking is already complete!)
+      const needExtractedPages = !cp.textChunkingDone || shouldRunVisualPhase();
+      extractedPages =
+        needExtractedPages && cp.extractionDone
+          ? storage.loadExtractedPagesCache<ExtractedPage[]>(docId)
+          : null;
 
-      cp.textChunkingDone = true;
-      cp.timingsMs.textChunking = Date.now() - tChunk;
+      if (needExtractedPages && (!extractedPages || !cp.extractionDone)) {
+        const t0 = Date.now();
+        syncProgress(
+          'extracting',
+          'extracting_text',
+          3,
+          'Phase 1/2 (Text-First): Extracting text and page metadata...',
+          { error: undefined, lastErrorDetails: undefined, ocrRequired: false, multimodalStatus: 'pending' }
+        );
 
-      // Preserve any already-created visual/ocr chunks if resuming
-      const existingNonText = storage
-        .getChunks([docId])
-        .filter((c) => c.contentType !== 'text' && c.contentType !== 'table' && c.contentType !== 'figure_caption');
-      storage.replaceDocumentChunks(docId, [...textChunks, ...existingNonText]);
-      storage.saveCheckpoint(docId, cp);
-    }
+        const extraction = await extractPdfText(pdfBuffer, {
+          skipOperatorScan: true,
+          shouldCancel: options?.shouldCancel,
+          onProgress: (processed, total) => {
+            metrics.totalPages = total;
+            metrics.processedPages = processed;
+            metrics.pagesRemaining = Math.max(0, total - processed);
+            const pct = 3 + (processed / Math.max(1, total)) * 17;
+            syncProgress(
+              'extracting',
+              'extracting_text',
+              pct,
+              `Extracting text: page ${processed} / ${total}...`,
+              { pageCount: total }
+            );
+          },
+        });
 
-    // Release raw extracted page structures immediately in Fast mode to keep RAM low on huge PDFs
-    if (!shouldRunVisualPhase()) {
-      extractedPages = null;
+        extractedPages = extraction.pages;
+        cp.extractionDone = true;
+        cp.pageCount = extraction.pageCount;
+        cp.pdfMetadata = extraction.metadata;
+        cp.isScannedPdf = extraction.ocrRequired;
+        cp.timingsMs.textExtraction = Date.now() - t0;
+
+        // Detect commercial document types (e-way bill, invoice, PO, receipt, memo, bill of exchange) in PDFs
+        const sampleText = extractedPages
+          .slice(0, 3)
+          .map((p) => p.text)
+          .join('\n');
+        const profile = detectCommercialDocumentProfile(sampleText, existing.name);
+        if (profile.isCommercial && profile.docType !== 'general') {
+          storage.updateDocument(docId, {
+            fileKind: 'pdf',
+            documentCategoryType: profile.docType,
+          });
+        }
+
+        // Avoid writing a 15-25 MB line-bbox JSON cache during Fast Indexing on huge digital books (saves event-loop time);
+        // smaller PDFs and visual/scanned runs persist it immediately.
+        if (shouldRunVisualPhase() || extraction.pageCount <= 120) {
+          storage.saveExtractedPagesCache(docId, extractedPages);
+        }
+        storage.saveCheckpoint(docId, cp);
+      }
+
+      metrics.totalPages = cp.pageCount;
+      metrics.processedPages = cp.pageCount;
+      metrics.pagesRemaining = 0;
+
+      // A2. Text Chunking (overlapping 800-1000 tokens)
+      checkCancel();
+      if (!cp.textChunkingDone || (textChunks.length === 0 && !cp.isScannedPdf)) {
+        const tChunk = Date.now();
+        syncProgress(
+          'chunking',
+          'chunking_content',
+          22,
+          `Chunking ${cp.pageCount} pages into overlapping technical segments...`,
+          { pageCount: cp.pageCount, pdfMetadata: cp.pdfMetadata, isScannedPdf: cp.isScannedPdf }
+        );
+
+        textChunks = pCfg.enableTextExtraction && extractedPages
+          ? chunkExtractedPages(docId, existing.name, extractedPages, {
+              chunkSizeTokens: pCfg.chunkSizeTokens,
+              chunkOverlapTokens: pCfg.chunkOverlapTokens,
+            })
+          : [];
+
+        cp.textChunkingDone = true;
+        cp.timingsMs.textChunking = Date.now() - tChunk;
+
+        // Preserve any already-created visual/ocr chunks if resuming
+        const existingNonText = storage
+          .getChunks([docId])
+          .filter((c) => c.contentType !== 'text' && c.contentType !== 'table' && c.contentType !== 'figure_caption');
+        storage.replaceDocumentChunks(docId, [...textChunks, ...existingNonText]);
+        storage.saveCheckpoint(docId, cp);
+      }
+
+      // Release raw extracted page structures immediately in Fast mode to keep RAM low on huge PDFs
+      if (!shouldRunVisualPhase()) {
+        extractedPages = null;
+      }
     }
 
     metrics.chunksGenerated = storage.getChunks([docId]).length;

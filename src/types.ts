@@ -198,6 +198,10 @@ export interface EngineeringDoc {
   summary: string;
   sha256: string;
   mimeType: string;
+  fileKind?: 'pdf' | 'image' | 'spreadsheet';
+  documentCategoryType?: string;
+  sheetNames?: string[];
+  sheetCount?: number;
   processingMode: ProcessingMode;
   status: DocumentStatus;
   pipelineStatus?: CanonicalDocumentStatus;
@@ -552,4 +556,23 @@ export interface HealthStatus {
     dataDir: string;
     writable: boolean;
   };
+}
+
+export interface SpreadsheetSheetPreview {
+  sheetIndex: number;
+  sheetName: string;
+  rowCount: number;
+  colCount: number;
+  detectedDocType: string;
+  extractedFields: Array<{ label: string; value: string }>;
+  headers: string[];
+  rows: string[][];
+  truncated?: boolean;
+}
+
+export interface SpreadsheetWorkbookPreview {
+  docId: string;
+  docName: string;
+  sheetCount: number;
+  sheets: SpreadsheetSheetPreview[];
 }

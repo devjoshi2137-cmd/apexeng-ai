@@ -62,11 +62,21 @@ const PROCESSING_STATUSES = new Set([
   'verifying',
 ]);
 
+function parseMarkdownTableCells(line: string): string[] {
+  const cleaned = line.trim().replace(/^\|/, '').replace(/\|$/, '');
+  return cleaned.split(/(?<!\\)\|/).map((cell) => cell.replace(/\\\|/g, '|').trim());
+}
+
+function isMarkdownTableSeparator(line: string): boolean {
+  const cells = parseMarkdownTableCells(line);
+  return cells.length >= 2 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+}
+
 function renderFormattedText(text: string): React.ReactNode {
   // Handle multi-line $$...$$ and \[...\] display equations cleanly before line-by-line markdown parsing
   const blockSegments = text.split(/(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\])/g);
 
-  return blockSegments.flatMap((seg, segIdx) => {
+  return blockSegments.flatMap<React.ReactNode>((seg, segIdx) => {
     if (
       (seg.startsWith('$$') && seg.endsWith('$$') && seg.length > 4) ||
       (seg.startsWith('\\[') && seg.endsWith('\\]') && seg.length > 4)
@@ -75,45 +85,98 @@ function renderFormattedText(text: string): React.ReactNode {
     }
 
     const lines = seg.split('\n');
-    return lines.map((line, idx) => {
+    const nodes: React.ReactNode[] = [];
+    for (let idx = 0; idx < lines.length; idx++) {
+      const line = lines[idx];
       const key = `${segIdx}-${idx}`;
       const trimmed = line.trim();
       if (!trimmed) {
-        return <div key={key} className="h-2" />;
+        nodes.push(<div key={key} className="h-2" />);
+        continue;
+      }
+
+      // Render Markdown Tables (| Col1 | Col2 |) cleanly
+      if (
+        trimmed.startsWith('|') &&
+        trimmed.endsWith('|') &&
+        idx + 1 < lines.length &&
+        isMarkdownTableSeparator(lines[idx + 1])
+      ) {
+        const headers = parseMarkdownTableCells(trimmed);
+        const bodyRows: string[][] = [];
+        let cursor = idx + 2;
+        while (cursor < lines.length) {
+          const rowLine = lines[cursor].trim();
+          if (!rowLine.startsWith('|') || !rowLine.includes('|')) break;
+          bodyRows.push(parseMarkdownTableCells(rowLine));
+          cursor++;
+        }
+        idx = cursor - 1;
+        nodes.push(
+          <div key={key} className="my-2.5 overflow-x-auto rounded-xl border border-slate-700/70 bg-slate-950/60">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead className="bg-slate-900/90 border-b border-slate-700/80 text-amber-300">
+                <tr>
+                  {headers.map((h, hi) => (
+                    <th key={hi} className="px-3 py-2 font-semibold whitespace-nowrap">
+                      {renderInlineWithMath(h)}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/70 text-slate-200">
+                {bodyRows.map((row, ri) => (
+                  <tr key={ri} className="hover:bg-slate-900/50 transition-colors">
+                    {headers.map((_, ci) => (
+                      <td key={ci} className="px-3 py-2 align-top">
+                        {renderInlineWithMath(row[ci] ?? '')}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        );
+        continue;
       }
 
       if (trimmed.startsWith('#### ')) {
-        return (
+        nodes.push(
           <h5 key={key} className="text-xs font-semibold uppercase tracking-wider text-cyan-300 mt-2 mb-0.5">
             {renderInlineWithMath(trimmed.slice(5))}
           </h5>
         );
+        continue;
       }
       if (trimmed.startsWith('### ')) {
-        return (
+        nodes.push(
           <h4 key={key} className="text-sm font-semibold text-cyan-300 mt-2.5 mb-1">
             {renderInlineWithMath(trimmed.slice(4))}
           </h4>
         );
+        continue;
       }
       if (trimmed.startsWith('## ')) {
-        return (
+        nodes.push(
           <h3 key={key} className="text-base font-bold text-white mt-2.5 mb-1">
             {renderInlineWithMath(trimmed.slice(3))}
           </h3>
         );
+        continue;
       }
       if (trimmed.startsWith('- ') || trimmed.startsWith('* ') || trimmed.startsWith('• ')) {
-        return (
+        nodes.push(
           <div key={key} className="flex items-start space-x-2 pl-1">
             <span className="text-cyan-400 mt-2 w-1.5 h-1.5 rounded-full bg-cyan-400 shrink-0" />
             <span className="flex-1">{renderInlineWithMath(trimmed.slice(2))}</span>
           </div>
         );
+        continue;
       }
       const numMatch = trimmed.match(/^(\d+)\.\s+(.+)$/);
       if (numMatch) {
-        return (
+        nodes.push(
           <div key={key} className="flex items-start space-x-2 pl-1">
             <span className="text-cyan-400 font-mono text-xs font-semibold mt-0.5 shrink-0">
               {numMatch[1]}.
@@ -121,10 +184,12 @@ function renderFormattedText(text: string): React.ReactNode {
             <span className="flex-1">{renderInlineWithMath(numMatch[2])}</span>
           </div>
         );
+        continue;
       }
 
-      return <p key={key}>{renderInlineWithMath(line)}</p>;
-    });
+      nodes.push(<p key={key}>{renderInlineWithMath(line)}</p>);
+    }
+    return nodes;
   });
 }
 
@@ -624,13 +689,13 @@ export default function App() {
         ) : (
           <>
             <Upload className="w-3.5 h-3.5" />
-            <span>Upload PDF / Schematic</span>
+            <span>Upload PDF / Excel / Diagram</span>
           </>
         )}
         <input
           ref={fileInputRef}
           type="file"
-          accept=".pdf,application/pdf,.png,.jpg,.jpeg,.webp,.bmp,.gif,image/png,image/jpeg,image/webp,image/bmp,image/gif"
+          accept=".pdf,application/pdf,.xlsx,.xls,.xlsm,.xlsb,.csv,.tsv,.ods,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv,text/tab-separated-values,application/vnd.oasis.opendocument.spreadsheet,.png,.jpg,.jpeg,.webp,.bmp,.gif,image/png,image/jpeg,image/webp,image/bmp,image/gif"
           multiple
           className="hidden"
           onChange={(e) => {
@@ -690,7 +755,12 @@ export default function App() {
                         {doc.name}
                       </h3>
                       <div className="text-[10px] text-slate-400 mt-0.5">
-                        {doc.size} • {doc.pageCount ? `${doc.pageCount} pgs` : 'parsing...'}
+                        {doc.size} •{' '}
+                        {doc.pageCount
+                          ? doc.fileKind === 'spreadsheet' || /\.(xlsx|xls|xlsm|xlsb|csv|tsv|ods)$/i.test(doc.name)
+                            ? `${doc.pageCount} sheet${doc.pageCount === 1 ? '' : 's'}`
+                            : `${doc.pageCount} pgs`
+                          : 'parsing...'}
                         {doc.visualAssetCount > 0 ? ` • ${doc.visualAssetCount} figs` : ''}
                       </div>
                     </div>

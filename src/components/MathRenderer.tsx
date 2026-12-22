@@ -217,9 +217,9 @@ export function renderKatexHtml(latex: string, displayMode: boolean): string {
 export function renderInlineWithMath(segment: string): React.ReactNode {
   if (!segment) return segment;
 
-  // Match $$...$$, \[...\], \(...\), inline $...$ (including "$1 / (hA)$", while still avoiding unclosed currency like "$100"), **...**, *...*, `...`
+  // Match $$...$$, \[...\], \(...\), inline $...$ (including "$1 / (hA)$", while avoiding currency like "$100.00 and $25.00"), **...**, *...*, `...`
   const tokenRegex =
-    /(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\$(?!\d+(?:[.,]\d+)?(?:\s+[A-Za-z]{3,}|$))[^\n$]{1,140}?\$|\*\*[^*]+\*\*|\*[^*\n]+?\*|`[^`]+`)/g;
+    /(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\$(?!\s*[\d,]+(?:\.\d+)?(?:[\s,;.)\]]|$))[^\n$]{1,140}?\$|\*\*[^*]+\*\*|\*[^*\n]+?\*|`[^`]+`)/g;
 
   const parts = segment.split(tokenRegex);
   return parts.map((part, idx) => {
@@ -244,11 +244,19 @@ export function renderInlineWithMath(segment: string): React.ReactNode {
       (part.startsWith('\\(') && part.endsWith('\\)') && part.length > 4)
     ) {
       const rawInner = part.startsWith('\\(') ? part.slice(2, -2) : part.slice(1, -1);
-      // Guard against accidentally paired distant prose delimiters (e.g., > 6 multi-letter English words without LaTeX commands)
+      // Guard against accidentally paired distant prose delimiters or currency amounts like "$25.50, total $"
       const proseWords = (rawInner.match(/\b[a-z]{4,}\b/g) || []).filter(
         (w) => !/^(?:frac|sqrt|cdot|times|delta|partial|nabla|sigma|alpha|beta|gamma|rho|theta|infty|mathrm|text|body|slab|left|right)$/.test(w)
       );
-      if (proseWords.length > 5 && !/\\(?:frac|partial|nabla|Delta|sigma|alpha|rho|cdot|mathrm)/.test(rawInner)) {
+      const looksLikeCurrencySpan =
+        part.startsWith('$') &&
+        /^\s*\d[\d,]*(?:\.\d{1,4})?(?:\s*$|[\s,;.)])/.test(rawInner) &&
+        !/[\\^_=]/.test(rawInner) &&
+        !/\/\s*\(/.test(rawInner);
+      if (
+        looksLikeCurrencySpan ||
+        (proseWords.length > 5 && !/\\(?:frac|partial|nabla|Delta|sigma|alpha|rho|cdot|mathrm)/.test(rawInner))
+      ) {
         return part
       .replace(/([\dA-Za-z]\s*)[\u0326\u2126]/g, '$1\u03A9')
       .replace(/\\Omega\b/g, '\u03A9')

@@ -41,15 +41,17 @@ export const UploadView: React.FC<UploadViewProps> = ({
       const lower = f.name.toLowerCase();
       return (
         lower.endsWith('.pdf') ||
+        /\.(xlsx|xls|xlsm|xlsb|csv|tsv|ods)$/i.test(lower) ||
         /\.(png|jpe?g|webp|bmp|gif)$/i.test(lower) ||
         f.type === 'application/pdf' ||
+        /spreadsheetml|ms-excel|opendocument\.spreadsheet|csv|tab-separated/i.test(f.type) ||
         /^image\/(png|jpeg|jpg|webp|bmp|gif)$/i.test(f.type)
       );
     };
     const validFiles = Array.from(files).filter(isSupportedFile);
     if (validFiles.length !== files.length) {
       setErrorMsg(
-        'Only PDF documents (.pdf) and schematic diagram images (.png, .jpg, .jpeg, .webp, .bmp) are supported.'
+        'Supported formats: PDF (.pdf), Excel/CSV (.xlsx, .xls, .csv, .ods), and schematic/scanned images (.png, .jpg, .webp, .bmp).'
       );
     } else {
       setErrorMsg(null);
@@ -140,7 +142,7 @@ export const UploadView: React.FC<UploadViewProps> = ({
             <input
               ref={inputRef}
               type="file"
-              accept=".pdf,application/pdf,.png,.jpg,.jpeg,.webp,.bmp,.gif,image/png,image/jpeg,image/webp,image/bmp,image/gif"
+              accept=".pdf,application/pdf,.xlsx,.xls,.xlsm,.xlsb,.csv,.tsv,.ods,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv,text/tab-separated-values,application/vnd.oasis.opendocument.spreadsheet,.png,.jpg,.jpeg,.webp,.bmp,.gif,image/png,image/jpeg,image/webp,image/bmp,image/gif"
               multiple
               className="hidden"
               onChange={(e) => {
@@ -152,10 +154,10 @@ export const UploadView: React.FC<UploadViewProps> = ({
               <FileUp className="w-6 h-6" />
             </div>
             <p className="text-sm font-semibold text-white">
-              Drag & drop engineering PDFs or schematic diagrams here, or click to browse
+              Drag & drop PDFs, Excel spreadsheets (.xlsx/.xls/.csv), or schematic images here
             </p>
             <p className="text-xs text-slate-400 mt-1">
-              Supports technical PDFs (.pdf) and schematic diagram images (.png, .jpg, .webp)
+              Supports technical PDFs, schematic images, and commercial sheets (E-Way Bills, Invoices, POs, Receipts, Memos, Bills of Exchange)
             </p>
           </div>
 
@@ -239,6 +241,9 @@ export const UploadView: React.FC<UploadViewProps> = ({
                 className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2.5 text-xs text-white focus:outline-none focus:border-cyan-500"
               >
                 <option value="Engineering Specifications">Engineering Specifications</option>
+                <option value="Commercial & Spreadsheet Documents">Commercial & Spreadsheet Documents</option>
+                <option value="Invoices, E-Way Bills & Purchase Orders">Invoices, E-Way Bills & Purchase Orders</option>
+                <option value="Receipts, Memos & Bills of Exchange">Receipts, Memos & Bills of Exchange</option>
                 <option value="Material & Metallurgy Standards">Material & Metallurgy Standards</option>
                 <option value="Structural & CAD Calculations">Structural & CAD Calculations</option>
                 <option value="Safety & Compliance Manuals">Safety & Compliance Manuals</option>

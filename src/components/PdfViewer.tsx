@@ -14,11 +14,18 @@ import {
   Layers,
   Loader2,
   Maximize2,
+  Search,
+  Table2,
   X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import type { EngineeringDoc, NormalizedBoundingBox, VisualAsset } from '../types';
+import type {
+  EngineeringDoc,
+  NormalizedBoundingBox,
+  SpreadsheetWorkbookPreview,
+  VisualAsset,
+} from '../types';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -62,10 +69,15 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   const isImageDoc = Boolean(
     doc.mimeType?.startsWith('image/') || /\.(png|jpe?g|webp|bmp|gif)$/i.test(doc.name)
   );
+  const isSpreadsheetDoc = Boolean(
+    doc.fileKind === 'spreadsheet' || /\.(xlsx|xls|xlsm|xlsb|csv|tsv|ods)$/i.test(doc.name)
+  );
   const [imageNaturalSize, setImageNaturalSize] = useState<{ width: number; height: number }>({
     width: 0,
     height: 0,
   });
+  const [spreadsheetPreview, setSpreadsheetPreview] = useState<SpreadsheetWorkbookPreview | null>(null);
+  const [sheetSearch, setSheetSearch] = useState<string>('');
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const textLayerRef = useRef<HTMLDivElement | null>(null);
@@ -125,6 +137,34 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     setImageNaturalSize({ width: 0, height: 0 });
 
     const fileUrl = `/api/documents/${encodeURIComponent(doc.id)}/file`;
+
+    if (isSpreadsheetDoc) {
+      fetch(`/api/documents/${encodeURIComponent(doc.id)}/spreadsheet`)
+        .then((r) => r.json())
+        .then((data) => {
+          if (cancelled) return;
+          if (!data.success || !data.preview) {
+            throw new Error(data.error || 'Failed to parse spreadsheet preview');
+          }
+          const preview = data.preview as SpreadsheetWorkbookPreview;
+          setSpreadsheetPreview(preview);
+          const count = Math.max(1, preview.sheetCount || preview.sheets.length || 1);
+          setNumPages(count);
+          const startSheet = targetPage && targetPage >= 1 && targetPage <= count ? targetPage : 1;
+          setCurrentPage(startSheet);
+          setPageInput(String(startSheet));
+          setHasAutoFitted(true);
+          setLoading(false);
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          setError(err instanceof Error ? err.message : 'Failed to load Excel / CSV spreadsheet.');
+          setLoading(false);
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
 
     if (isImageDoc) {
       setNumPages(1);
@@ -349,6 +389,8 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
 
   const handleFitWidth = async () => {
     if (!viewportContainerRef.current) return;
+    if (isSpreadsheetDoc) return;
+
     if (isImageDoc) {
       if (imageNaturalSize.width <= 0) return;
       const containerWidth = Math.max(280, viewportContainerRef.current.clientWidth - 48);
@@ -364,6 +406,28 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     setZoom(Math.max(0.5, Math.min(2.5, fitScale)));
     page.cleanup();
   };
+
+  const activeSheet =
+    isSpreadsheetDoc && spreadsheetPreview
+      ? spreadsheetPreview.sheets[Math.max(0, Math.min(spreadsheetPreview.sheets.length - 1, currentPage - 1))] ||
+        spreadsheetPreview.sheets[0] ||
+        null
+      : null;
+
+  useEffect(() => {
+    if (!isSpreadsheetDoc || !activeSheet) return;
+    const lines: string[] = [
+      `Document: ${doc.name} — Sheet ${activeSheet.sheetIndex}: ${activeSheet.sheetName} (${activeSheet.detectedDocType})`,
+    ];
+    if (activeSheet.extractedFields.length > 0) {
+      lines.push(...activeSheet.extractedFields.map((f) => `${f.label}: ${f.value}`));
+    }
+    if (activeSheet.headers.length > 0) {
+      lines.push(activeSheet.headers.join('\t'));
+      lines.push(...activeSheet.rows.map((r) => r.join('\t')));
+    }
+    setCurrentPageText(lines.join('\n'));
+  }, [isSpreadsheetDoc, activeSheet, doc.name]);
 
   const currentPageAssets = docAssets.filter((a) => a.pageNumber === currentPage);
   const showHighlightOnCurrentPage =
@@ -403,10 +467,10 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
           <a
             href={`/api/documents/${encodeURIComponent(doc.id)}/file?download=1`}
             className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-[11px] font-medium flex items-center space-x-1.5 transition-colors border border-slate-700/70"
-            title="Download original PDF"
+            title={isSpreadsheetDoc ? 'Download original Excel / CSV file' : isImageDoc ? 'Download original image' : 'Download original PDF'}
           >
             <Download className="w-3.5 h-3.5 text-amber-400" />
-            <span className="hidden sm:inline">PDF</span>
+            <span className="hidden sm:inline">{isSpreadsheetDoc ? 'Excel/CSV' : isImageDoc ? 'Image' : 'PDF'}</span>
           </a>
           <a
             href={`/api/documents/${encodeURIComponent(doc.id)}/file`}
@@ -449,7 +513,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
             }}
             className="flex items-center space-x-1.5 text-xs text-slate-300"
           >
-            <span>Page</span>
+            <span>{isSpreadsheetDoc ? 'Sheet' : 'Page'}</span>
             <input
               type="text"
               value={pageInput}
@@ -621,6 +685,119 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         )}
 
         {!loading && !error && (
+          isSpreadsheetDoc && activeSheet ? (
+            <div className="space-y-3 select-text">
+              {/* Multi-Sheet Selector Pills */}
+              {spreadsheetPreview && spreadsheetPreview.sheets.length > 1 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {spreadsheetPreview.sheets.map((s) => (
+                    <button
+                      key={s.sheetIndex}
+                      type="button"
+                      onClick={() => goToPage(s.sheetIndex)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors ${
+                        s.sheetIndex === activeSheet.sheetIndex
+                          ? 'bg-amber-500/20 border-amber-500/60 text-amber-300'
+                          : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
+                      }`}
+                    >
+                      {s.sheetIndex}. {s.sheetName}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {/* Detected Commercial Document Type & Extracted Fields */}
+              <div className="rounded-xl border border-slate-800 bg-slate-900/90 p-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center space-x-2">
+                    <Table2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                    <span className="text-xs font-semibold text-white">
+                      {activeSheet.sheetName}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-[10px] font-semibold text-emerald-300">
+                      {activeSheet.detectedDocType}
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-slate-400">
+                    {activeSheet.rowCount} rows × {activeSheet.colCount} columns
+                  </span>
+                </div>
+
+                {activeSheet.extractedFields.length > 0 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1 border-t border-slate-800/80">
+                    {activeSheet.extractedFields.map((f, fi) => (
+                      <div
+                        key={fi}
+                        className="px-2.5 py-1.5 rounded-lg bg-slate-950/80 border border-slate-800/80 flex items-baseline justify-between gap-2"
+                      >
+                        <span className="text-[10px] uppercase tracking-wide text-slate-400 shrink-0">
+                          {f.label}
+                        </span>
+                        <span className="text-xs font-medium text-amber-200 text-right truncate" title={f.value}>
+                          {f.value}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={sheetSearch}
+                    onChange={(e) => setSheetSearch(e.target.value)}
+                    placeholder="Filter rows in this sheet (e.g. invoice, GSTIN, item, HSN)..."
+                    className="w-full bg-slate-950 border border-slate-800 rounded-lg pl-8 pr-3 py-1.5 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-amber-500/60"
+                  />
+                </div>
+              </div>
+
+              {/* Scrollable Sheet Grid */}
+              <div className="rounded-xl border border-slate-800 bg-slate-900 overflow-auto max-h-[65vh] shadow-xl">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead className="sticky top-0 bg-slate-950 border-b border-slate-700 text-amber-300 z-10">
+                    <tr>
+                      <th className="px-2.5 py-2 font-mono text-[10px] text-slate-500 border-r border-slate-800 w-10">
+                        #
+                      </th>
+                      {activeSheet.headers.map((h, hi) => (
+                        <th key={hi} className="px-3 py-2 font-semibold whitespace-nowrap border-r border-slate-800/70">
+                          {h}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/80 text-slate-200">
+                    {activeSheet.rows
+                      .filter((r) =>
+                        !sheetSearch.trim()
+                          ? true
+                          : r.some((cell) => cell.toLowerCase().includes(sheetSearch.trim().toLowerCase()))
+                      )
+                      .map((row, ri) => (
+                        <tr key={ri} className="hover:bg-slate-800/50 transition-colors">
+                          <td className="px-2.5 py-1.5 font-mono text-[10px] text-slate-500 border-r border-slate-800">
+                            {ri + 1}
+                          </td>
+                          {activeSheet.headers.map((_, ci) => (
+                            <td key={ci} className="px-3 py-1.5 border-r border-slate-800/60 whitespace-nowrap">
+                              {row[ci] ?? ''}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                  </tbody>
+                </table>
+              </div>
+              {activeSheet.truncated && (
+                <p className="text-[11px] text-slate-400 text-center">
+                  Showing first 500 rows in preview (all rows are indexed for AI extraction & search).
+                </p>
+              )}
+            </div>
+          ) : (
           <div className="relative w-fit mx-auto shadow-2xl shadow-black/60 rounded-lg overflow-hidden border border-slate-800 bg-white select-text">
             {isImageDoc ? (
               <img
@@ -666,6 +843,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
               </div>
             )}
           </div>
+          )
         )}
       </div>
     </div>

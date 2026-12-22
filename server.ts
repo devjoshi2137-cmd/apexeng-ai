@@ -29,6 +29,11 @@ import { normalizeQdrantUrl, qdrantStore } from './server/qdrant.js';
 import { resolveRetrievalConfig, runHybridRAGQuery } from './server/ragPipeline.js';
 import { storage } from './server/storage.js';
 import {
+  ALLOWED_SPREADSHEET_EXTS,
+  extractSpreadsheetDocument,
+  isSpreadsheetFilenameOrMime,
+} from './server/spreadsheetExtractor.js';
+import {
   deleteVectorsFromConfiguredStores,
   getVectorBackendStatuses,
 } from './server/vectorStore.js';
@@ -77,6 +82,16 @@ app.get('/readyz', (_req, res) => {
 
 const ALLOWED_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif']);
 
+const SPREADSHEET_MIME_MAP: Record<string, string> = {
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.xlsm': 'application/vnd.ms-excel.sheet.macroEnabled.12',
+  '.xlsb': 'application/vnd.ms-excel.sheet.binary.macroEnabled.12',
+  '.xls': 'application/vnd.ms-excel',
+  '.csv': 'text/csv',
+  '.tsv': 'text/tab-separated-values',
+  '.ods': 'application/vnd.oasis.opendocument.spreadsheet',
+};
+
 const upload = multer({
   storage: multer.diskStorage({
     destination: (_req, _file, cb) => {
@@ -88,7 +103,8 @@ const upload = multer({
     },
     filename: (_req, file, cb) => {
       const ext = path.extname(file.originalname || '.pdf').toLowerCase();
-      const safeExt = ext === '.pdf' || ALLOWED_IMAGE_EXTS.has(ext) ? ext : '.bin';
+      const safeExt =
+        ext === '.pdf' || ALLOWED_IMAGE_EXTS.has(ext) || ALLOWED_SPREADSHEET_EXTS.has(ext) ? ext : '.bin';
       cb(null, `upload-${Date.now()}-${crypto.randomBytes(4).toString('hex')}${safeExt}`);
     },
   }),
@@ -102,10 +118,18 @@ const upload = multer({
     const isImageMime =
       typeof file.mimetype === 'string' &&
       /^image\/(png|jpeg|jpg|webp|bmp|gif)$/i.test(file.mimetype);
-    if (ext !== '.pdf' && !isPdfMime && !ALLOWED_IMAGE_EXTS.has(ext) && !isImageMime) {
+    const isSpreadsheet = isSpreadsheetFilenameOrMime(file.originalname, file.mimetype);
+    if (
+      ext !== '.pdf' &&
+      !isPdfMime &&
+      !ALLOWED_IMAGE_EXTS.has(ext) &&
+      !isImageMime &&
+      !ALLOWED_SPREADSHEET_EXTS.has(ext) &&
+      !isSpreadsheet
+    ) {
       cb(
         new Error(
-          `Unsupported file "${file.originalname}". Supported formats: PDF (.pdf) and Schematic Images (.png, .jpg, .jpeg, .webp, .bmp).`
+          `Unsupported file "${file.originalname}". Supported formats: PDF (.pdf), Excel/CSV (.xlsx, .xls, .csv, .ods), and Images (.png, .jpg, .webp).`
         )
       );
       return;
@@ -126,25 +150,27 @@ async function computeFileSha256(filePath: string): Promise<string> {
 
 type DetectedFileFormat =
   | { kind: 'pdf'; ext: '.pdf'; mimeType: 'application/pdf' }
-  | { kind: 'image'; ext: '.png' | '.jpg' | '.webp' | '.bmp' | '.gif'; mimeType: string };
+  | { kind: 'image'; ext: '.png' | '.jpg' | '.webp' | '.bmp' | '.gif'; mimeType: string }
+  | { kind: 'spreadsheet'; ext: string; mimeType: string };
 
-function detectUploadedFileFormat(filePath: string): DetectedFileFormat | null {
+function detectUploadedFileFormat(filePath: string, originalName?: string): DetectedFileFormat | null {
   let fd: number | null = null;
   try {
     const stat = fs.statSync(filePath);
-    if (stat.size < 8) return null;
-    const buf = Buffer.allocUnsafe(16);
+    if (stat.size < 2) return null;
+    const buf = Buffer.allocUnsafe(Math.min(256, stat.size));
     fd = fs.openSync(filePath, 'r');
-    const bytesRead = fs.readSync(fd, buf, 0, 16, 0);
-    if (bytesRead < 4) return null;
+    const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+    if (bytesRead < 2) return null;
 
-    if (buf.subarray(0, bytesRead).toString('latin1').includes('%PDF-')) {
+    const head16 = buf.subarray(0, Math.min(16, bytesRead));
+    if (bytesRead >= 4 && head16.toString('latin1').includes('%PDF-')) {
       return { kind: 'pdf', ext: '.pdf', mimeType: 'application/pdf' };
     }
-    if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    if (bytesRead >= 4 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
       return { kind: 'image', ext: '.png', mimeType: 'image/png' };
     }
-    if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    if (bytesRead >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
       return { kind: 'image', ext: '.jpg', mimeType: 'image/jpeg' };
     }
     if (
@@ -154,11 +180,53 @@ function detectUploadedFileFormat(filePath: string): DetectedFileFormat | null {
     ) {
       return { kind: 'image', ext: '.webp', mimeType: 'image/webp' };
     }
-    if (buf[0] === 0x42 && buf[1] === 0x4d) {
+    if (bytesRead >= 2 && buf[0] === 0x42 && buf[1] === 0x4d) {
       return { kind: 'image', ext: '.bmp', mimeType: 'image/bmp' };
     }
     if (bytesRead >= 6 && /^GIF8[79]a$/.test(buf.subarray(0, 6).toString('ascii'))) {
       return { kind: 'image', ext: '.gif', mimeType: 'image/gif' };
+    }
+
+    const ext = path.extname(originalName || filePath || '').toLowerCase();
+    const isZipMagic = bytesRead >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && (buf[2] === 0x03 || buf[2] === 0x05);
+    const isOle2Magic =
+      bytesRead >= 8 &&
+      buf[0] === 0xd0 &&
+      buf[1] === 0xcf &&
+      buf[2] === 0x11 &&
+      buf[3] === 0xe0 &&
+      buf[4] === 0xa1 &&
+      buf[5] === 0xb1 &&
+      buf[6] === 0x1a &&
+      buf[7] === 0xe1;
+
+    if (ALLOWED_SPREADSHEET_EXTS.has(ext)) {
+      if ((ext === '.xlsx' || ext === '.xlsm' || ext === '.xlsb' || ext === '.ods') && isZipMagic) {
+        return { kind: 'spreadsheet', ext, mimeType: SPREADSHEET_MIME_MAP[ext] || 'application/octet-stream' };
+      }
+      if (ext === '.xls') {
+        const textHead = buf.subarray(0, bytesRead).toString('utf8').trimStart().toLowerCase();
+        const isXmlOrHtmlOrText =
+          isOle2Magic ||
+          isZipMagic ||
+          textHead.startsWith('<') ||
+          !buf.subarray(0, bytesRead).includes(0x00);
+        if (isXmlOrHtmlOrText) {
+          return { kind: 'spreadsheet', ext: '.xls', mimeType: SPREADSHEET_MIME_MAP['.xls'] };
+        }
+      }
+      if (ext === '.csv' || ext === '.tsv') {
+        const hasUtf16Bom =
+          bytesRead >= 2 && ((buf[0] === 0xff && buf[1] === 0xfe) || (buf[0] === 0xfe && buf[1] === 0xff));
+        const hasNullByte = buf.subarray(0, bytesRead).includes(0x00);
+        if (!hasNullByte || hasUtf16Bom) {
+          return {
+            kind: 'spreadsheet',
+            ext,
+            mimeType: SPREADSHEET_MIME_MAP[ext] || 'text/csv',
+          };
+        }
+      }
     }
     return null;
   } catch {
@@ -748,6 +816,28 @@ app.get('/api/documents/:id/assets', (req, res) => {
   });
 });
 
+// Return structured preview tables & extracted commercial fields for Excel / CSV documents
+app.get('/api/documents/:id/spreadsheet', (req, res) => {
+  const doc = storage.getDocumentById(req.params.id);
+  if (!doc) {
+    return res.status(404).json({ success: false, error: 'Document not found' });
+  }
+  if (doc.fileKind !== 'spreadsheet' && !isSpreadsheetFilenameOrMime(doc.storedFileName || doc.name, doc.mimeType)) {
+    return res.status(400).json({ success: false, error: 'Document is not a spreadsheet' });
+  }
+  let preview = storage.loadSpreadsheetPreviewCache(doc.id);
+  if (!preview) {
+    const buf = storage.readPdfBuffer(doc.storedFileName);
+    if (!buf) {
+      return res.status(404).json({ success: false, error: 'Stored spreadsheet file is missing on disk' });
+    }
+    const parsed = extractSpreadsheetDocument(doc.id, doc.name, buf);
+    preview = parsed.preview;
+    storage.saveSpreadsheetPreviewCache(doc.id, preview);
+  }
+  return res.json({ success: true, preview });
+});
+
 // Securely serve extracted PNG images & lazily render page thumbnails on demand for text-only pages
 app.get('/api/assets/:docId/:fileName', async (req, res) => {
   const docId = path.basename(req.params.docId);
@@ -965,11 +1055,12 @@ app.post('/api/documents/upload', (req, res) => {
       for (const file of uploadedFiles) {
         const tempPath = file.path;
         try {
-          const detected = tempPath ? detectUploadedFileFormat(tempPath) : null;
+          const detected = tempPath ? detectUploadedFileFormat(tempPath, file.originalname) : null;
           if (!tempPath || !detected) {
             errors.push({
               fileName: file.originalname,
-              error: 'Unsupported or invalid file signature. Upload a valid PDF or schematic image (.png, .jpg, .webp, .bmp).',
+              error:
+                'Unsupported or invalid file signature. Upload a valid PDF, Excel/CSV (.xlsx, .xls, .csv, .ods), or image (.png, .jpg, .webp, .bmp).',
             });
             continue;
           }
@@ -990,10 +1081,16 @@ app.post('/api/documents/upload', (req, res) => {
           storage.savePdfFromFile(storedFileName, tempPath);
 
           const isImage = detected.kind === 'image';
+          const isSpreadsheet = detected.kind === 'spreadsheet';
           const newDoc: EngineeringDoc = {
             id: docId,
             name: file.originalname,
-            category: isImage && category === 'Engineering Specifications' ? 'Schematic Diagrams & Drawings' : category,
+            category:
+              isImage && category === 'Engineering Specifications'
+                ? 'Schematic Diagrams & Drawings'
+                : isSpreadsheet && category === 'Engineering Specifications'
+                  ? 'Commercial & Spreadsheet Documents'
+                  : category,
             uploadDate: new Date().toISOString().split('T')[0],
             createdAt: new Date().toISOString(),
             size: formatBytes(file.size),
@@ -1003,15 +1100,20 @@ app.post('/api/documents/upload', (req, res) => {
               customSummary ||
               (isImage
                 ? `Engineering Schematic Diagram: ${file.originalname}`
-                : `Engineering PDF: ${file.originalname}`),
+                : isSpreadsheet
+                  ? `Excel / CSV Document: ${file.originalname}`
+                  : `Engineering PDF: ${file.originalname}`),
             sha256,
             mimeType: detected.mimeType,
             storedFileName,
+            fileKind: detected.kind,
             processingMode,
             status: 'queued',
             statusMessage: isImage
               ? 'Schematic diagram uploaded. Queued for OCR, Gemini Vision & vector indexing...'
-              : `PDF uploaded (${processingMode} mode). Queued for text-first extraction...`,
+              : isSpreadsheet
+                ? 'Spreadsheet uploaded. Queued for sheet extraction, commercial field parsing & indexing...'
+                : `PDF uploaded (${processingMode} mode). Queued for text-first extraction...`,
             progress: 2,
             textIndexed: false,
             bm25Indexed: false,
@@ -1059,7 +1161,7 @@ app.post('/api/documents/upload', (req, res) => {
       if (createdDocs.length === 0 && duplicates.length > 0 && errors.length === 0) {
         return res.status(409).json({
           success: false,
-          error: `Duplicate PDF detected: "${duplicates[0].fileName}" matches already uploaded document "${duplicates[0].existingName}".`,
+          error: `Duplicate document detected: "${duplicates[0].fileName}" matches already uploaded document "${duplicates[0].existingName}".`,
           duplicates,
         });
       }

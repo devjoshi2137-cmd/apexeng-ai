@@ -184,6 +184,71 @@
   transform: translateY(0.5px);
 }
 
+/* High-visibility YouTube Link Import Box & Button (Dark + Light Themes) */
+.youtube-import-box {
+  background: linear-gradient(155deg, rgba(14, 116, 144, 0.22) 0%, rgba(30, 58, 138, 0.24) 100%);
+  border: 1.5px solid rgba(56, 189, 248, 0.48);
+  box-shadow: 0 8px 22px -10px rgba(14, 165, 233, 0.35), inset 0 1px 0 rgba(186, 230, 253, 0.14);
+}
+
+.youtube-import-title {
+  color: #7dd3fc;
+}
+
+.youtube-link-input {
+  background-color: rgba(6, 16, 36, 0.92);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: #f8fafc;
+}
+
+.youtube-link-input::placeholder {
+  color: #cbd5e1;
+}
+
+.youtube-link-input:focus {
+  outline: none;
+  border-color: #38bdf8;
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.22);
+}
+
+.btn-link-sky {
+  background-image: linear-gradient(135deg, #0284c7 0%, #2563eb 100%);
+  color: #ffffff;
+  border: 1px solid rgba(125, 211, 252, 0.45);
+  box-shadow: 0 6px 18px -6px rgba(14, 165, 233, 0.55);
+  transition: filter 160ms ease, transform 140ms ease, box-shadow 160ms ease, opacity 160ms ease;
+}
+
+.btn-link-sky:hover:not(:disabled) {
+  filter: brightness(1.1);
+  box-shadow: 0 8px 22px -4px rgba(37, 99, 235, 0.65);
+}
+
+.btn-link-sky:disabled {
+  opacity: 0.85;
+  cursor: not-allowed;
+}
+
+html[data-theme="light"] .youtube-import-box {
+  background: linear-gradient(155deg, rgba(224, 242, 254, 0.92) 0%, rgba(219, 234, 254, 0.92) 100%);
+  border: 1.5px solid rgba(2, 132, 199, 0.48);
+  box-shadow: 0 8px 20px -10px rgba(2, 132, 199, 0.24);
+}
+
+html[data-theme="light"] .youtube-import-title {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .youtube-link-input {
+  background-color: #ffffff;
+  border: 1px solid rgba(2, 132, 199, 0.45);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .youtube-link-input::placeholder {
+  color: #475569;
+}
+
 /* Light-Mode Contrast Safety & Palette Adaptation for Modals, Panels & PDF Controls */
 html[data-theme="light"] .glass-header {
   box-shadow: 0 4px 20px rgba(15, 23, 42, 0.06);

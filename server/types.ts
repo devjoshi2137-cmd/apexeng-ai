@@ -530,6 +530,7 @@ export interface RAGResponse {
     fallbackPenalty: number;
   };
   informationFound: boolean;
+  queryMode?: string;
   retrievalMode?: 'hybrid' | 'bm25_fallback' | 'vector_only';
   fallbackNotice?: string;
   lowConfidenceWarning?: string;

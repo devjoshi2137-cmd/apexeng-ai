@@ -394,7 +394,16 @@ function computeCalibratedConfidence(params: {
     };
   }
 
-  const sigTerms = extractQueryTopicSignals(params.query).topicTerms;
+  const framingAndPrepositionWords = new Set([
+    'against', 'between', 'within', 'without', 'through', 'across', 'under', 'above', 'below', 'before', 'after', 'during',
+    'check', 'verify', 'audit', 'compare', 'derive', 'calculate', 'compute', 'extract', 'explain', 'summarize', 'review',
+    'margin', 'safe', 'safety', 'limit', 'limits', 'maximum', 'minimum', 'allowable', 'permissible', 'compliant', 'compliance',
+    'formula', 'formulas', 'equation', 'equations', 'diagram', 'diagrams', 'schematic', 'table', 'tables', 'values', 'value',
+    'rating', 'ratings', 'standard', 'standards', 'status', 'overall', 'packet', 'spec', 'specs',
+  ]);
+  const rawSigTerms = extractQueryTopicSignals(params.query).topicTerms;
+  const filteredSigTerms = rawSigTerms.filter((t) => !framingAndPrepositionWords.has(t));
+  const sigTerms = filteredSigTerms.length > 0 ? filteredSigTerms : rawSigTerms;
   const combinedBodyText = params.selectedCandidates
     .slice(0, 10)
     .map((c) => `${c.chunk.docName} ${c.chunk.sectionTitle || ''} ${c.chunk.text}`.toLowerCase())
@@ -1026,9 +1035,36 @@ export async function runHybridRAGQuery(params: {
       d.multimodalStatus === 'pending'
   );
 
-  // Stage 1: Query Understanding & Expansion
+  // Stage 1: Query Understanding & Expansion + Focus Mode Alignment
   const quStart = Date.now();
   const qu = analyzeQueryIntent(params.prompt, params.conversationHistory);
+  const rawFocusMode = (params.queryMode || 'Comprehensive Answer').trim();
+  type FocusModeKey =
+    | 'comprehensive'
+    | 'diagram_visual'
+    | 'table_value'
+    | 'safety_compliance'
+    | 'formula_calculation';
+  const focusModeKey: FocusModeKey = /diagram|visual/i.test(rawFocusMode)
+    ? 'diagram_visual'
+    : /table|value/i.test(rawFocusMode)
+      ? 'table_value'
+      : /safety|compliance/i.test(rawFocusMode)
+        ? 'safety_compliance'
+        : /formula|calculation/i.test(rawFocusMode)
+          ? 'formula_calculation'
+          : 'comprehensive';
+  const normalizedFocusLabel =
+    focusModeKey === 'diagram_visual'
+      ? 'Diagram & Visual Analysis'
+      : focusModeKey === 'table_value'
+        ? 'Table & Value Extraction'
+        : focusModeKey === 'safety_compliance'
+          ? 'Safety & Compliance Check'
+          : focusModeKey === 'formula_calculation'
+            ? 'Formula & Calculation Check'
+            : 'Comprehensive Answer';
+
   const hasImageTargetDoc = targetDocs.some(
     (d) =>
       d.mimeType?.startsWith('image/') ||
@@ -1051,11 +1087,14 @@ export async function runHybridRAGQuery(params: {
     /\b(e-?way\s*bill|ewb|invoice|purchase\s*order|receipt|credit\s*memo|debit\s*memo|bill\s+of\s+exchange|gstin|hsn|drawer|drawee|payee|excel|spreadsheet)\b/i.test(
       params.prompt
     );
-  if (hasImageTargetDoc) {
+  if (hasImageTargetDoc || focusModeKey === 'diagram_visual') {
     qu.needsVisualEvidence = true;
     if (qu.intent === 'text') qu.intent = 'multimodal';
   }
-  if ((hasSpreadsheetTargetDoc || hasYoutubeTargetDoc) && !hasImageTargetDoc) {
+  if (focusModeKey === 'formula_calculation') {
+    qu.wantsEquations = true;
+  }
+  if ((hasSpreadsheetTargetDoc || hasYoutubeTargetDoc) && !hasImageTargetDoc && focusModeKey !== 'diagram_visual') {
     qu.needsVisualEvidence = false;
   }
   const isComplexQuery =
@@ -1255,8 +1294,19 @@ export async function runHybridRAGQuery(params: {
         b: cfg.bm25B,
       });
 
+      const focusHintQuery =
+        focusModeKey === 'diagram_visual'
+          ? `${params.prompt} diagram figure schematic illustration chart`
+          : focusModeKey === 'table_value'
+            ? `${params.prompt} table values specification rating tolerance`
+            : focusModeKey === 'safety_compliance'
+              ? `${params.prompt} safety limit allowable factor standard code warning`
+              : focusModeKey === 'formula_calculation'
+                ? `${params.prompt} equation formula derive calculate unit`
+                : null;
       const subQueries = extractComplexSubQueries(params.prompt);
-      if (subQueries.length >= 2 || targetDocs.length > 1) {
+      const effectiveSubQueries = focusHintQuery ? [...subQueries, focusHintQuery] : subQueries;
+      if (effectiveSubQueries.length >= 2 || Boolean(focusHintQuery) || targetDocs.length > 1) {
         const mergedMap = new Map<string, BM25Candidate>();
         const subHitsCount = new Map<string, number>();
 
@@ -1265,7 +1315,7 @@ export async function runHybridRAGQuery(params: {
           subHitsCount.set(c.chunk.id, 1);
         }
 
-        for (const sub of subQueries) {
+        for (const sub of effectiveSubQueries) {
           const subRes = bm25Index.search(sub, {
             docIds: activeDocIds,
             topK: Math.min(20, Math.max(10, Math.ceil(topKTarget / 2))),
@@ -1652,11 +1702,42 @@ export async function runHybridRAGQuery(params: {
       if (hasAllPrimary) strength += 3;
 
       if (qu.wantsEquations && /(?:eqn\.|\(\d+\.\d+\)|=\s*[-∆∂∇∑]|q\s*=|Q\s*=)/i.test(c.text)) {
-        strength += 4;
+        strength += focusModeKey === 'formula_calculation' ? 7 : 4;
+      }
+      if (
+        focusModeKey === 'diagram_visual' &&
+        (c.contentType === 'diagram' ||
+          c.contentType === 'image' ||
+          c.contentType === 'graph' ||
+          c.contentType === 'figure_caption' ||
+          c.contentType === 'ocr_text' ||
+          Boolean(c.imageId) ||
+          /\b(?:fig(?:ure)?\.?\s*\d+|diagram|schematic|flowchart|cross-?section)\b/i.test(c.text))
+      ) {
+        strength += Boolean(c.imageId) || c.contentType === 'diagram' || c.contentType === 'image' ? 9 : 5;
+        hasSectionMatch = true;
+      }
+      if (
+        focusModeKey === 'table_value' &&
+        (c.contentType === 'table' ||
+          c.text.split('\n').filter((l) => l.includes('|') || /\t/.test(l)).length >= 2 ||
+          /\b(?:table\s+\d+|specification|tolerance|rating|parameter|unit|grade|dimensions?)\b/i.test(c.text))
+      ) {
+        strength += c.contentType === 'table' ? 9 : 5;
+        hasSectionMatch = true;
+      }
+      if (
+        focusModeKey === 'safety_compliance' &&
+        /\b(?:safety|factor\s+of\s+safety|fos|limit|maximum|minimum|allowable|permissible|tolerance|threshold|warning|caution|hazard|risk|compliance|standard|code|worst[- ]case|IS\s*\d+|ISO\s*\d+|IEC\s*\d+|IEEE\s*\d+|ASTM\s*[A-Z]?\d+|ASME|OSHA|BIS|NBC)\b|_[mM]ax\b|<=|>=/i.test(
+          c.text
+        )
+      ) {
+        strength += 7;
+        hasSectionMatch = true;
       }
 
       if (
-        (hasSectionMatch && c.text.length >= 150) ||
+        (hasSectionMatch && c.text.length >= 90) ||
         (hasAllPrimary && probeTerms.length >= 2 && c.text.length >= 250)
       ) {
         headingHits.push({ chunk: c, matchStrength: strength });
@@ -1929,17 +2010,64 @@ export async function runHybridRAGQuery(params: {
     }
   }
 
-  // Ensure cross-document, multi-sheet Excel, and mixed-PDF (page + content-type) diversity so complex questions cover every relevant source
+  // Ensure cross-document, multi-sheet Excel, focus-mode, and mixed-PDF (page + content-type) diversity
   const hasMixedContentTypes =
     rrfOutcome.fused.length > 1 &&
     new Set(rrfOutcome.fused.map((c) => c.chunk.contentType)).size > 1;
+  const needsFocusModeDiversity = focusModeKey !== 'comprehensive';
   if (
     rrfOutcome.fused.length > 0 &&
-    (targetDocs.length > 1 || hasSpreadsheetTargetDoc || isComplexQuery || qu.needsVisualEvidence || hasMixedContentTypes)
+    (targetDocs.length > 1 ||
+      hasSpreadsheetTargetDoc ||
+      isComplexQuery ||
+      qu.needsVisualEvidence ||
+      hasMixedContentTypes ||
+      needsFocusModeDiversity)
   ) {
-    const maxDiversified = Math.max(effectiveTopN, isComplexQuery || targetDocs.length > 1 || hasMixedContentTypes ? 12 : effectiveTopN);
+    const maxDiversified = Math.max(
+      effectiveTopN,
+      isComplexQuery || targetDocs.length > 1 || hasMixedContentTypes || needsFocusModeDiversity ? 12 : effectiveTopN
+    );
     const selectedIds = new Set(selectedCandidates.map((c) => c.chunk.id));
     const additions: FusedCandidate[] = [];
+
+    // 0. Guarantee Focus-Mode signature chunks (diagrams/tables/safety/equations) are never crowded out
+    if (needsFocusModeDiversity) {
+      const isFocusMatch = (c: FusedCandidate): boolean => {
+        if (focusModeKey === 'diagram_visual') {
+          return (
+            c.chunk.contentType === 'diagram' ||
+            c.chunk.contentType === 'image' ||
+            c.chunk.contentType === 'graph' ||
+            c.chunk.contentType === 'figure_caption' ||
+            c.chunk.contentType === 'ocr_text' ||
+            Boolean(c.chunk.imageId) ||
+            /\b(?:fig(?:ure)?\.?\s*\d+|diagram|schematic|flowchart)\b/i.test(c.chunk.text)
+          );
+        }
+        if (focusModeKey === 'table_value') {
+          return c.chunk.contentType === 'table' || /\|/.test(c.chunk.text);
+        }
+        if (focusModeKey === 'safety_compliance') {
+          return /\b(?:safety|factor\s+of\s+safety|limit|allowable|permissible|warning|caution|hazard|compliance|standard|code|IS\s*\d+|ISO\s*\d+|IEC\s*\d+|IEEE\s*\d+|ASTM\s*[A-Z]?\d+|ASME|OSHA)\b/i.test(
+            c.chunk.text
+          );
+        }
+        if (focusModeKey === 'formula_calculation') {
+          return /(?:eqn\.|equation|formula|\(\d+\.\d+\)|=|\\frac|\bwhere\s+[a-z])/i.test(c.chunk.text);
+        }
+        return false;
+      };
+      let focusAdded = 0;
+      for (const c of rrfOutcome.fused) {
+        if (focusAdded >= 4 || additions.length + selectedCandidates.length >= maxDiversified) break;
+        if (isFocusMatch(c) && !selectedIds.has(c.chunk.id)) {
+          selectedIds.add(c.chunk.id);
+          additions.push(c);
+          focusAdded++;
+        }
+      }
+    }
 
     // 1. Guarantee at least one top hit per selected document
     for (const d of targetDocs) {
@@ -2303,12 +2431,32 @@ ${bodyText}`;
 - Address EVERY sub-question explicitly in clear labeled sections, double-check all numerical sums, tax calculations, circuit formulas, and cross-page consistency/discrepancies step by step, and include a clear comparison Markdown table when reconciling across pages or documents.`
       : '';
 
+  const focusModeInstructionBlock =
+    focusModeKey === 'diagram_visual'
+      ? `\nACTIVE FOCUS MODE — DIAGRAM & VISUAL ANALYSIS:
+- Prioritize visual evidence, attached diagram/page images, figure captions, component callouts, axes/legends, and schematic wiring/flow topology.
+- Structure "## Theory & Direct Answer" around visual walkthrough & topology, trace signal/structural/fluid paths step by step, cite every figure number and Page N clearly, and list visible diagram ratings/callouts in "keyParameters".`
+      : focusModeKey === 'table_value'
+        ? `\nACTIVE FOCUS MODE — TABLE & VALUE EXTRACTION:
+- Prioritize quantitative values, specifications, schedules, properties, tolerances, and tabular rows from EVIDENCE.
+- ALWAYS present extracted specifications and tabular data as crisp Markdown tables (\`| Parameter / Item | Value | Unit / Spec | Source |\`), and populate every key numerical specification & unit cleanly in "keyParameters".`
+        : focusModeKey === 'safety_compliance'
+          ? `\nACTIVE FOCUS MODE — SAFETY & COMPLIANCE CHECK:
+- Conduct a strict engineering safety, design-limit, and standards compliance audit from EVIDENCE.
+- Explicitly report: (1) Governing codes/standards cited (IS, ISO, IEC, IEEE, ASTM, ASME, etc.), (2) Maximum/minimum allowable limits & safety factors, (3) Comparison of operating/design values vs limits with clear status (**WITHIN LIMIT / COMPLIANT**, **EXCEEDS LIMIT / NON-COMPLIANT**, or **NOT SPECIFIED IN EVIDENCE**), and (4) Caution/hazard requirements.`
+          : focusModeKey === 'formula_calculation'
+            ? `\nACTIVE FOCUS MODE — FORMULA & CALCULATION CHECK:
+- Focus strictly on governing mathematical/engineering equations, derivations, dimensional units, constants, and numerical verification.
+- Populate the structured "equations" array with clean LaTeX formulas, list every variable with exact SI/engineering units, verify units/dimensional consistency, and show clear step-by-step substituted numerical calculations.`
+            : '';
+
   const systemInstruction = `You are ApexEng AI, a senior engineering, multimodal schematic, commercial, and spreadsheet document intelligence assistant.
-Query Mode: ${params.queryMode || 'Comprehensive Answer'}
+Query Mode: ${normalizedFocusLabel}
 Detected Subject: ${qu.technicalSubject}
 
 RESPONSE CLARITY & STRUCTURE RULES:
 - Answer the user's question thoroughly and directly using ONLY retrieved EVIDENCE passages and attached page/diagram images.
+- Use standard typographic quotes (" " or ' '), NEVER emit raw LaTeX text quote macros like \\textquotedblright, \\textquotedblleft, \\textendash, or \\textemdash.
 - NEVER copy or repeat textbook title pages, copyright notices, or permission clauses unless explicitly asked for publication metadata.
 - Structure "answer" cleanly in Markdown:
   ## ${isCommercialDomain && !hasTechnicalOrVisualEvidence ? 'Document Summary & Key Extracted Details' : 'Theory & Direct Answer'}
@@ -2317,6 +2465,7 @@ RESPONSE CLARITY & STRUCTURE RULES:
   ### Detailed Concepts & Breakdown
   (Clear bullet points and Markdown tables presenting extracted commercial fields, schematic pin/component traces, and engineering principles without repeating identical sentences.)
   - Clearly label any brief bridging clarification beyond verbatim evidence as "(General context)".
+${focusModeInstructionBlock}
 ${commercialInstructionBlock}
 ${engineeringInstructionBlock}
 ${mixedSynthesisBlock}
@@ -2650,6 +2799,7 @@ STRICT GROUNDING RULES:
         answer: synth.answer,
         equations: synth.equations,
         informationFound: selectedCandidates.length > 0 && cal.score >= 0.28,
+        queryMode: normalizedFocusLabel,
         citations: cal.score >= 0.28 ? groundedCitations : [],
         keyParameters: synth.keyParameters,
         confidenceScore: cal.score,
@@ -2768,6 +2918,12 @@ STRICT GROUNDING RULES:
     const repairLatexField = (val: string | undefined): string => {
       if (!val) return '';
       return val
+        .replace(/\\textquotedblleft\b/g, '“')
+        .replace(/\\textquotedblright\b/g, '”')
+        .replace(/\\textquoteleft\b/g, '‘')
+        .replace(/\\textquoteright\b/g, '’')
+        .replace(/\\textendash\b/g, '–')
+        .replace(/\\textemdash\b/g, '—')
         .replace(/\t(ext(?:bf|it|rm|tt)?|imes|heta|au|o|an|riangle)\b/g, '\\t$1')
         .replace(/\t(ext\{)/g, '\\t$1')
         .replace(/\f(rac|orall)\b/g, '\\f$1')
@@ -2948,6 +3104,7 @@ STRICT GROUNDING RULES:
           ? rawParsed.equations.filter((eq) => eq && typeof eq.formula === 'string' && eq.formula.trim())
           : [],
         informationFound: Boolean(rawParsed.informationFound),
+        queryMode: normalizedFocusLabel,
         visualLimitations: combinedLimitations,
         citations: validCitations,
         keyParameters: Array.isArray(rawParsed.keyParameters) ? rawParsed.keyParameters : [],
@@ -3007,6 +3164,7 @@ STRICT GROUNDING RULES:
           answer: synth.answer,
           equations: synth.equations,
           informationFound: hasBodyEvidence && cal.score >= 0.25,
+          queryMode: normalizedFocusLabel,
           citations: groundedCitations,
           keyParameters: synth.keyParameters,
           confidenceScore: cal.score,

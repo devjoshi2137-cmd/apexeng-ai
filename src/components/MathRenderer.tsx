@@ -36,9 +36,19 @@ const UNICODE_TO_LATEX: Array<[RegExp, string]> = [
   [/⁴/g, '^4'],
 ];
 
+function cleanLatexTextMacros(s: string): string {
+  return s
+    .replace(/\\textquotedblleft\b/g, '“')
+    .replace(/\\textquotedblright\b/g, '”')
+    .replace(/\\textquoteleft\b/g, '‘')
+    .replace(/\\textquoteright\b/g, '’')
+    .replace(/\\textendash\b/g, '–')
+    .replace(/\\textemdash\b/g, '—');
+}
+
 function repairCorruptedLatex(raw: string): string {
   if (!raw) return raw;
-  let s = raw;
+  let s = cleanLatexTextMacros(raw);
   // Restore JSON-escaped ASCII control chars when Gemini writes single-backslash LaTeX (\t, \r, \n, \b, \f) inside JSON
   s = s
     .replace(/\t(ext(?:bf|it|rm|tt)?|imes|heta|au|o|an|riangle|op|ilde)\b/g, '\\t$1')
@@ -257,7 +267,7 @@ export function renderInlineWithMath(segment: string): React.ReactNode {
         looksLikeCurrencySpan ||
         (proseWords.length > 5 && !/\\(?:frac|partial|nabla|Delta|sigma|alpha|rho|cdot|mathrm)/.test(rawInner))
       ) {
-        return part
+        return cleanLatexTextMacros(part)
       .replace(/([\dA-Za-z]\s*)[\u0326\u2126]/g, '$1\u03A9')
       .replace(/\\boldsymbol\{([^}]+)\}/g, '$1')
       .replace(/\\boldsymbol\s*/g, '')
@@ -307,7 +317,7 @@ export function renderInlineWithMath(segment: string): React.ReactNode {
       );
     }
 
-    return part
+    return cleanLatexTextMacros(part)
       .replace(/([\dA-Za-z]\s*)[\u0326\u2126]/g, '$1\u03A9')
       .replace(/\\boldsymbol\{([^}]+)\}/g, '$1')
       .replace(/\\boldsymbol\s*/g, '')

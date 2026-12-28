@@ -1242,6 +1242,12 @@ export default function App() {
                                     Limited Evidence
                                   </span>
                                 )}
+                                {msg.result.queryMode &&
+                                  msg.result.queryMode !== 'Comprehensive Answer' && (
+                                    <span className="text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-cyan-500/12 text-cyan-300 border border-cyan-500/30">
+                                      {msg.result.queryMode}
+                                    </span>
+                                  )}
                               </div>
                               <div className="flex items-center space-x-1.5 text-[11px]">
                                 <span className="text-slate-400">Confidence</span>
@@ -1528,7 +1534,17 @@ export default function App() {
                           void handleRunQuery();
                         }
                       }}
-                      placeholder="Ask an engineering question, request equations, or explore figures..."
+                      placeholder={
+                        queryMode === 'Diagram & Visual Analysis'
+                          ? 'Ask about circuit schematics, flowcharts, figures, graphs, or visual callouts...'
+                          : queryMode === 'Table & Value Extraction'
+                            ? 'Extract specifications, line-item tables, tolerances, BOMs, or numerical ratings...'
+                            : queryMode === 'Safety & Compliance Check'
+                              ? 'Audit safety factors, allowable limits, codes/standards (IS/ISO/IEEE), or hazard checks...'
+                              : queryMode === 'Formula & Calculation Check'
+                                ? 'Derive equations, verify formulas, check units, or compute numerical values...'
+                                : 'Ask an engineering question, request equations, or explore figures...'
+                      }
                       className="flex-1 glass-input rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:border-amber-500/80 focus:ring-2 focus:ring-amber-500/20 shadow-inner transition-all"
                     />
                     <button

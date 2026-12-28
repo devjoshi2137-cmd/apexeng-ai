@@ -217,9 +217,9 @@ export function renderKatexHtml(latex: string, displayMode: boolean): string {
 export function renderInlineWithMath(segment: string): React.ReactNode {
   if (!segment) return segment;
 
-  // Match $$...$$, \[...\], \(...\), inline $...$ (including "$1 / (hA)$", while avoiding currency like "$100.00 and $25.00"), **...**, *...*, `...`
+  // Match $$...$$, \[...\], \(...\), inline $...$ (including number-first KaTeX like "$8.55 \text{ V}$", "$123.3^{\circ}\text{C}$", and "$1 / (hA)$" while avoiding currency like "$100.00 and $25.00" or "$10.50-$25.00"), **...**, *...*, `...`
   const tokenRegex =
-    /(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\$(?!\s*[\d,]+(?:\.\d+)?(?:[\s,;.)\]]|$))[^\n$]{1,140}?\$|\*\*[^*]+\*\*|\*[^*\n]+?\*|`[^`]+`)/g;
+    /(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\$\s*\d[\d,]*(?:\.\d+)?(?:[^\n$]*?(?:[\\^_=×·°]|\/\s*\())[^\n$]{0,80}?\$|\$(?!\s*[\d,]+(?:\.\d+)?(?:\s|[-,;)\]]|\.(?:\s|$)|$))[^\n$]{1,140}?\$|\*\*[^*]+\*\*|\*[^*\n]+?\*|`[^`]+`)/g;
 
   const parts = segment.split(tokenRegex);
   return parts.map((part, idx) => {

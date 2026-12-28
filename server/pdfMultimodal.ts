@@ -4,7 +4,7 @@ import { createRequire } from 'module';
 import { pathToFileURL } from 'url';
 import { createCanvas, loadImage, type Canvas } from '@napi-rs/canvas';
 import { config } from './config.js';
-import type { DetectedRawBox, ExtractedPage } from './pdfExtractor.js';
+import { clonePdfBytes, type DetectedRawBox, type ExtractedPage } from './pdfExtractor.js';
 import { storage } from './storage.js';
 import type {
   NormalizedBoundingBox,
@@ -348,7 +348,7 @@ export async function extractMultimodalPageAssets(
   const standardFontDataUrl = fontsUrl.endsWith('/') ? fontsUrl : `${fontsUrl}/`;
 
   const loadingTask = pdfjs.getDocument({
-    data: new Uint8Array(pdfBuffer),
+    data: clonePdfBytes(pdfBuffer),
     useSystemFonts: true,
     standardFontDataUrl,
     verbosity: 0,
@@ -563,7 +563,7 @@ export async function renderSinglePageThumbnailOnDemand(
   const standardFontDataUrl = fontsUrl.endsWith('/') ? fontsUrl : `${fontsUrl}/`;
 
   const loadingTask = pdfjs.getDocument({
-    data: new Uint8Array(pdfBuffer),
+    data: clonePdfBytes(pdfBuffer),
     useSystemFonts: true,
     standardFontDataUrl,
     verbosity: 0,
@@ -724,7 +724,7 @@ export async function renderSinglePageForVisionOnDemand(
   const standardFontDataUrl = fontsUrl.endsWith('/') ? fontsUrl : `${fontsUrl}/`;
 
   const loadingTask = pdfjs.getDocument({
-    data: new Uint8Array(pdfBuffer.buffer, pdfBuffer.byteOffset, pdfBuffer.byteLength),
+    data: clonePdfBytes(pdfBuffer),
     useSystemFonts: true,
     disableFontFace: true,
     standardFontDataUrl,

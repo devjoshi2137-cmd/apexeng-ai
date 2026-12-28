@@ -426,6 +426,13 @@ function classifyPage(params: {
   };
 }
 
+/** Clone PDF bytes into a fresh unpooled Uint8Array so pdfjs worker transfer never detaches caller buffers. */
+export function clonePdfBytes(pdfBuffer: Buffer): Uint8Array {
+  const copy = new Uint8Array(pdfBuffer.byteLength);
+  copy.set(pdfBuffer);
+  return copy;
+}
+
 export async function extractPdfText(
   pdfBuffer: Buffer,
   options?: {
@@ -450,7 +457,7 @@ export async function extractPdfText(
   const standardFontDataUrl = fontsUrl.endsWith('/') ? fontsUrl : `${fontsUrl}/`;
 
   const loadingTask = pdfjs.getDocument({
-    data: new Uint8Array(pdfBuffer.buffer, pdfBuffer.byteOffset, pdfBuffer.byteLength),
+    data: clonePdfBytes(pdfBuffer),
     useSystemFonts: true,
     disableFontFace: true,
     isOffscreenCanvasSupported: false,
@@ -692,7 +699,7 @@ export async function detectVisualPagesFromPdf(
   const standardFontDataUrl = fontsUrl.endsWith('/') ? fontsUrl : `${fontsUrl}/`;
 
   const loadingTask = pdfjs.getDocument({
-    data: new Uint8Array(pdfBuffer.buffer, pdfBuffer.byteOffset, pdfBuffer.byteLength),
+    data: clonePdfBytes(pdfBuffer),
     useSystemFonts: true,
     disableFontFace: true,
     isOffscreenCanvasSupported: false,

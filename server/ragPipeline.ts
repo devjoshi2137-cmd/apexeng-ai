@@ -239,7 +239,9 @@ const GENERIC_QUERY_WORDS = new Set([
   'note',
   'notes',
   'question',
+  'questions',
   'answer',
+  'answers',
   'please',
   'tell',
   'what',
@@ -255,11 +257,93 @@ const GENERIC_QUERY_WORDS = new Set([
   'into',
   'using',
   'between',
+  'against',
+  'across',
+  'according',
+  'following',
   'given',
   'pdf',
+  'pdfs',
   'document',
+  'documents',
   'topic',
+  'topics',
+  'compare',
+  'comparison',
+  'contrast',
+  'versus',
+  'reconcile',
+  'reconciliation',
+  'discrepancy',
+  'discrepancies',
+  'difference',
+  'differences',
+  'calculate',
+  'calculation',
+  'calculations',
+  'compute',
+  'determine',
+  'verify',
+  'verification',
+  'check',
+  'extract',
+  'show',
+  'list',
+  'find',
+  'analyze',
+  'analysis',
+  'relationship',
+  'relationships',
+  'breakdown',
+  'remaining',
+  'payable',
+  'something',
+  'everything',
+  'related',
+  'including',
+  'components',
+  'parameters',
+  'specifications',
+  'information',
+  'values',
+  'totals',
 ]);
+
+function matchesTermWithStem(haystackLower: string, term: string): boolean {
+  if (!term) return true;
+  if (haystackLower.includes(term)) return true;
+  if (term.length >= 5) {
+    const stem = term.replace(/(?:ies|es|ed|ing|s)$/i, '');
+    if (stem.length >= 4 && haystackLower.includes(stem)) return true;
+  }
+  return false;
+}
+
+function extractComplexSubQueries(query: string): string[] {
+  const parts = query
+    .split(/[,;?]|\b(?:and also|and check|and explain|and compare|and verify|versus|vs\.?|compared to)\b|\s+\band\b\s+(?=[A-Za-z0-9])/i)
+    .map((s) => s.trim())
+    .filter((s) => {
+      if (s.length < 8) return false;
+      const meaningful = s
+        .toLowerCase()
+        .split(/[^a-z0-9-]+/)
+        .filter((w) => w.length >= 3 && !GENERIC_QUERY_WORDS.has(w));
+      return meaningful.length >= 2;
+    });
+  return Array.from(new Set(parts)).slice(0, 4);
+}
+
+function isComplexMultiPartQuery(query: string, docCount: number): boolean {
+  const trimmed = query.trim();
+  const wordCount = trimmed.split(/\s+/).filter(Boolean).length;
+  const subQueries = extractComplexSubQueries(trimmed);
+  const hasAnalyticalIntent =
+    /\b(compare|reconcile|discrepancy|difference|calculate|compute|derive|verify|cross[- ]?check|relationship|between|across|balance|remaining)\b/i.test(
+      trimmed
+    );
+  return docCount > 1 || subQueries.length >= 2 || wordCount >= 11 || (hasAnalyticalIntent && wordCount >= 6);
+}
 
 const isTocChunkText = isTocLikeText;
 
@@ -312,47 +396,75 @@ function computeCalibratedConfidence(params: {
 
   const sigTerms = extractQueryTopicSignals(params.query).topicTerms;
   const combinedBodyText = params.selectedCandidates
-    .slice(0, 4)
-    .map((c) => `${c.chunk.sectionTitle || ''} ${c.chunk.text}`.toLowerCase())
+    .slice(0, 10)
+    .map((c) => `${c.chunk.docName} ${c.chunk.sectionTitle || ''} ${c.chunk.text}`.toLowerCase())
     .join(' ');
 
   let termHits = 0;
   for (const t of sigTerms) {
-    if (combinedBodyText.includes(t)) termHits++;
+    if (matchesTermWithStem(combinedBodyText, t)) termHits++;
   }
-  const termCoverageRatio = sigTerms.length > 0 ? termHits / sigTerms.length : 0.7;
-  const lexicalMatch = Number((termCoverageRatio * 0.35).toFixed(3));
+  const termCoverageRatio = sigTerms.length > 0 ? termHits / sigTerms.length : 0.78;
+  const lexicalMatch = Number((termCoverageRatio * 0.34).toFixed(3));
 
   const topVector = Math.max(0, ...params.selectedCandidates.map((c) => c.vectorScore || 0));
-  const vectorScore = params.usedVectorSearch ? Number((Math.min(1, topVector) * 0.25).toFixed(3)) : 0;
+  const vectorScore = params.usedVectorSearch ? Number((Math.min(1, topVector) * 0.24).toFixed(3)) : 0;
 
   const rerankScores = params.selectedCandidates
-    .slice(0, 3)
+    .slice(0, 5)
     .map((c) => c.rerankScore ?? 0)
     .filter((s) => s > 0);
   const avgRerank =
     rerankScores.length > 0 ? rerankScores.reduce((a, b) => a + b, 0) / rerankScores.length : 0;
-  const rerankQuality = params.usedReranker ? Number((avgRerank * 0.3).toFixed(3)) : 0;
+  const rerankQuality = params.usedReranker ? Number((avgRerank * 0.28).toFixed(3)) : 0;
 
   const distinctPages = new Set(params.selectedCandidates.map((c) => `${c.chunk.docId}:${c.chunk.pageNumber}`)).size;
   const citationFactor = Math.min(1, Math.max(params.citationsCount, 1) / 3);
   const pageAgreementFactor = Math.min(1, distinctPages / 3);
   const evidenceCoverage = Number(((0.6 * citationFactor + 0.4 * pageAgreementFactor) * 0.18).toFixed(3));
 
+  // Grounded verification bonus when citations + synthesis confirm facts directly from selected body evidence
+  const verificationStrength =
+    params.geminiGenerationSucceeded && params.informationFound && params.citationsCount >= 1 && termCoverageRatio >= 0.5
+      ? Number((Math.min(0.22, 0.10 + Math.min(4, params.citationsCount) * 0.03)).toFixed(3))
+      : 0;
+
   let fallbackPenalty = 0;
-  if (!params.usedVectorSearch) fallbackPenalty += 0.08;
+  if (!params.usedVectorSearch) fallbackPenalty += 0.06;
   if (!params.geminiGenerationSucceeded) fallbackPenalty += 0.08;
   if (!params.hasBodyEvidence) fallbackPenalty += 0.45;
   fallbackPenalty = Number(fallbackPenalty.toFixed(3));
 
-  const genericMeta = new Set(['section', 'chapter', 'table', 'figure', 'value', 'values', 'point', 'points', 'number', 'according']);
+  const genericMeta = new Set([
+    'section',
+    'chapter',
+    'table',
+    'figure',
+    'value',
+    'values',
+    'point',
+    'points',
+    'number',
+    'according',
+    'invoice',
+    'invoices',
+    'diagram',
+    'diagrams',
+    'excel',
+    'sheet',
+    'sheets',
+    'total',
+    'totals',
+    'amount',
+    'amounts',
+  ]);
   const rareAnchorTerms = sigTerms.filter((t) => t.length >= 6 && !genericMeta.has(t));
   let rareMissedCount = 0;
   for (const rt of rareAnchorTerms) {
-    if (!combinedBodyText.includes(rt)) rareMissedCount++;
+    if (!matchesTermWithStem(combinedBodyText, rt)) rareMissedCount++;
   }
   const hasMissingKeySubject =
-    rareAnchorTerms.length > 0 && rareMissedCount / rareAnchorTerms.length >= 0.45;
+    rareAnchorTerms.length >= 2 && rareMissedCount / rareAnchorTerms.length >= 0.65;
 
   // If reranker used fast deterministic scoring or only BM25 ran, award strength when body coverage is strong
   const bm25RankStrength =
@@ -360,9 +472,16 @@ function computeCalibratedConfidence(params: {
       ? Math.min(0.28, (params.selectedCandidates[0]?.bm25Score ?? 0) > 1.0 ? 0.26 : 0.18)
       : 0;
 
-  let raw = lexicalMatch + vectorScore + rerankQuality + evidenceCoverage + bm25RankStrength - fallbackPenalty;
-  if (!params.hasBodyEvidence || termCoverageRatio < 0.5 || hasMissingKeySubject) {
-    raw = Math.min(raw, hasMissingKeySubject || termCoverageRatio < 0.35 ? 0.24 : 0.34);
+  let raw =
+    lexicalMatch +
+    vectorScore +
+    rerankQuality +
+    evidenceCoverage +
+    verificationStrength +
+    bm25RankStrength -
+    fallbackPenalty;
+  if (!params.hasBodyEvidence || termCoverageRatio < 0.4 || hasMissingKeySubject) {
+    raw = Math.min(raw, hasMissingKeySubject || termCoverageRatio < 0.3 ? 0.24 : 0.34);
   }
   const score = Number(Math.max(0.05, Math.min(0.97, raw)).toFixed(2));
   return {
@@ -787,7 +906,7 @@ async function rerankCandidatesWithGemini(
   reranked: FusedCandidate[];
   modelUsed: string;
 }> {
-  const pool = candidates.slice(0, Math.min(7, Math.max(topN + 2, 5)));
+  const pool = candidates.slice(0, Math.min(12, Math.max(topN + 2, 7)));
   if (pool.length <= 1) {
     return { reranked: pool, modelUsed: config.geminiRerankModel };
   }
@@ -795,9 +914,9 @@ async function rerankCandidatesWithGemini(
   const passagePayload = pool
     .map(
       (c, i) =>
-        `[${i}] id="${c.chunk.id}" pg=${c.chunk.pageNumber}${
+        `[${i}] id="${c.chunk.id}" doc="${c.chunk.docName}" pg=${c.chunk.pageNumber}${
           c.chunk.figureNumber ? ` fig="${c.chunk.figureNumber}"` : ''
-        }\n${c.chunk.text.slice(0, 320).replace(/\s+/g, ' ')}`
+        }\n${c.chunk.text.slice(0, 500).replace(/\s+/g, ' ')}`
     )
     .join('\n\n');
 
@@ -939,6 +1058,12 @@ export async function runHybridRAGQuery(params: {
   if ((hasSpreadsheetTargetDoc || hasYoutubeTargetDoc) && !hasImageTargetDoc) {
     qu.needsVisualEvidence = false;
   }
+  const isComplexQuery =
+    isComplexMultiPartQuery(params.prompt, targetDocs.length) ||
+    (hasSpreadsheetTargetDoc && targetDocs.some((d) => (d.sheetCount || d.pageCount || 1) > 1));
+  const effectiveTopN = isComplexQuery
+    ? Math.max(cfg.rerankTopN, Math.min(12, Math.max(8, targetDocs.length * 3 + 4)))
+    : cfg.rerankTopN;
   const quLatency = Date.now() - quStart;
 
   const extractionStatus: StageStatus =
@@ -1122,13 +1247,50 @@ export async function runHybridRAGQuery(params: {
   const bm25Task = Promise.resolve().then(() => {
     const bm25Start = Date.now();
     try {
+      const topKTarget = Math.min(60, Math.max(cfg.bm25TopK * 2, 36));
       const bm25Res = bm25Index.search(qu.expandedQuery, {
         docIds: activeDocIds,
-        topK: Math.min(50, Math.max(cfg.bm25TopK * 2, 30)),
+        topK: topKTarget,
         k1: cfg.bm25K1,
         b: cfg.bm25B,
       });
-      bm25Candidates = bm25Res.candidates;
+
+      const subQueries = extractComplexSubQueries(params.prompt);
+      if (subQueries.length >= 2 || targetDocs.length > 1) {
+        const mergedMap = new Map<string, BM25Candidate>();
+        const subHitsCount = new Map<string, number>();
+
+        for (const c of bm25Res.candidates) {
+          mergedMap.set(c.chunk.id, c);
+          subHitsCount.set(c.chunk.id, 1);
+        }
+
+        for (const sub of subQueries) {
+          const subRes = bm25Index.search(sub, {
+            docIds: activeDocIds,
+            topK: Math.min(20, Math.max(10, Math.ceil(topKTarget / 2))),
+            k1: cfg.bm25K1,
+            b: cfg.bm25B,
+          });
+          for (const sc of subRes.candidates) {
+            const count = (subHitsCount.get(sc.chunk.id) || 0) + 1;
+            subHitsCount.set(sc.chunk.id, count);
+            const prev = mergedMap.get(sc.chunk.id);
+            const bonusScore = sc.score + (count > 1 ? 1.1 : 0);
+            if (!prev || bonusScore > prev.score) {
+              mergedMap.set(sc.chunk.id, { ...sc, score: Number(bonusScore.toFixed(4)) });
+            }
+          }
+        }
+
+        bm25Candidates = Array.from(mergedMap.values())
+          .sort((a, b) => b.score - a.score)
+          .slice(0, topKTarget)
+          .map((c, idx) => ({ ...c, rank: idx + 1 }));
+      } else {
+        bm25Candidates = bm25Res.candidates;
+      }
+
       diagnostics.stages.bm25Retrieval = {
         status: 'success',
         latencyMs: Date.now() - bm25Start,
@@ -1139,6 +1301,7 @@ export async function runHybridRAGQuery(params: {
           k1: cfg.bm25K1,
           b: cfg.bm25B,
           queryTokens: bm25Res.queryTokens,
+          subQueriesExecuted: subQueries.length,
         },
       };
     } catch (err) {
@@ -1658,17 +1821,17 @@ export async function runHybridRAGQuery(params: {
   let selectedCandidates: FusedCandidate[] = [];
   const rerankStart = Date.now();
   const topCandidateText = `${rrfOutcome.fused[0]?.chunk.sectionTitle || ''} ${rrfOutcome.fused[0]?.chunk.text || ''}`.toLowerCase();
-  const topMatchedTerms = originalTopicSignals.topicTerms.filter((t) => topCandidateText.includes(t)).length;
+  const topMatchedTerms = originalTopicSignals.topicTerms.filter((t) => matchesTermWithStem(topCandidateText, t)).length;
   const topTermRatio = originalTopicSignals.topicTerms.length > 0 ? topMatchedTerms / originalTopicSignals.topicTerms.length : 1;
   const hasHighSignalFastHit =
-    rrfOutcome.fused.length <= cfg.rerankTopN ||
+    rrfOutcome.fused.length <= effectiveTopN ||
     qu.referencedFigures.length > 0 ||
     qu.referencedPages.length > 0 ||
     originalTopicSignals.sectionRefs.length > 0 ||
-    (topTermRatio >= 0.65 && (rrfOutcome.fused[0]?.bm25Score > 0 || rrfOutcome.fused[0]?.vectorScore > 0));
+    (!isComplexQuery && topTermRatio >= 0.65 && (rrfOutcome.fused[0]?.bm25Score > 0 || rrfOutcome.fused[0]?.vectorScore > 0));
 
   if (!cfg.enableReranker || !config.geminiApiKey) {
-    selectedCandidates = rrfOutcome.fused.slice(0, cfg.rerankTopN);
+    selectedCandidates = rrfOutcome.fused.slice(0, effectiveTopN);
     diagnostics.stages.reranking = {
       status: 'skipped',
       latencyMs: 0,
@@ -1685,15 +1848,15 @@ export async function runHybridRAGQuery(params: {
       },
     };
   } else if (hasHighSignalFastHit) {
-    const scoredFast = rrfOutcome.fused.slice(0, cfg.rerankTopN).map((c, idx) => {
-      const low = `${c.chunk.sectionTitle || ''} ${c.chunk.text}`.toLowerCase();
+    const scoredFast = rrfOutcome.fused.slice(0, effectiveTopN).map((c, idx) => {
+      const low = `${c.chunk.docName} ${c.chunk.sectionTitle || ''} ${c.chunk.text}`.toLowerCase();
       const termCov =
         originalTopicSignals.topicTerms.length > 0
-          ? originalTopicSignals.topicTerms.filter((t) => low.includes(t)).length /
+          ? originalTopicSignals.topicTerms.filter((t) => matchesTermWithStem(low, t)).length /
             originalTopicSignals.topicTerms.length
-          : 0.7;
+          : 0.72;
       const fastScore = Number(
-        Math.min(0.96, Math.max(0.45, 0.55 + termCov * 0.32 - idx * 0.03 + (c.vectorScore > 0 ? 0.05 : 0))).toFixed(4)
+        Math.min(0.96, Math.max(0.5, 0.58 + termCov * 0.3 - idx * 0.025 + (c.vectorScore > 0 ? 0.05 : 0))).toFixed(4)
       );
       return {
         ...c,
@@ -1718,7 +1881,7 @@ export async function runHybridRAGQuery(params: {
       const rerankRes = await rerankCandidatesWithGemini(
         params.prompt,
         rrfOutcome.fused,
-        cfg.rerankTopN
+        effectiveTopN
       );
       selectedCandidates = rerankRes.reranked;
       diagnostics.stages.reranking = {
@@ -1726,7 +1889,7 @@ export async function runHybridRAGQuery(params: {
         latencyMs: Date.now() - rerankStart,
         method: 'gemini-semantic-reranker',
         model: rerankRes.modelUsed,
-        inputCandidates: Math.min(7, rrfOutcome.fused.length),
+        inputCandidates: Math.min(12, rrfOutcome.fused.length),
         outputCandidates: selectedCandidates.length,
         details: {
           topRerankScore: selectedCandidates[0]?.rerankScore ?? 0,
@@ -1734,17 +1897,52 @@ export async function runHybridRAGQuery(params: {
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      selectedCandidates = rrfOutcome.fused.slice(0, cfg.rerankTopN);
+      selectedCandidates = rrfOutcome.fused.slice(0, effectiveTopN);
       diagnostics.stages.reranking = {
         status: 'failed',
         latencyMs: Date.now() - rerankStart,
         method: 'gemini-semantic-reranker',
         model: config.geminiRerankModel,
-        inputCandidates: Math.min(7, rrfOutcome.fused.length),
+        inputCandidates: Math.min(12, rrfOutcome.fused.length),
         outputCandidates: selectedCandidates.length,
         error: `Reranker failed (${msg}); fell back to top RRF candidates.`,
         details: {},
       };
+    }
+  }
+
+  // Ensure cross-document and multi-sheet Excel diversity so complex multi-source questions cover every matching doc/sheet
+  if (rrfOutcome.fused.length > 0 && (targetDocs.length > 1 || hasSpreadsheetTargetDoc)) {
+    const selectedIds = new Set(selectedCandidates.map((c) => c.chunk.id));
+    const additions: FusedCandidate[] = [];
+    for (const d of targetDocs) {
+      if (!selectedCandidates.some((c) => c.chunk.docId === d.id)) {
+        const hit = rrfOutcome.fused.find((c) => c.chunk.docId === d.id);
+        if (hit && !selectedIds.has(hit.chunk.id)) {
+          selectedIds.add(hit.chunk.id);
+          additions.push(hit);
+        }
+      }
+    }
+    if (hasSpreadsheetTargetDoc) {
+      const seenSheets = new Set(
+        selectedCandidates
+          .filter((c) => targetDocs.some((d) => d.id === c.chunk.docId && d.fileKind === 'spreadsheet'))
+          .map((c) => `${c.chunk.docId}:${c.chunk.pageNumber}`)
+      );
+      for (const c of rrfOutcome.fused) {
+        if (additions.length + selectedCandidates.length >= Math.max(effectiveTopN, 12)) break;
+        const isSpread = targetDocs.some((d) => d.id === c.chunk.docId && d.fileKind === 'spreadsheet');
+        const key = `${c.chunk.docId}:${c.chunk.pageNumber}`;
+        if (isSpread && !seenSheets.has(key) && !selectedIds.has(c.chunk.id)) {
+          seenSheets.add(key);
+          selectedIds.add(c.chunk.id);
+          additions.push(c);
+        }
+      }
+    }
+    if (additions.length > 0) {
+      selectedCandidates = [...selectedCandidates, ...additions].slice(0, Math.max(effectiveTopN, 12));
     }
   }
 
@@ -1969,8 +2167,11 @@ export async function runHybridRAGQuery(params: {
   // Stage 8: Compact Grounded Multimodal Answer Generation
   const corpusContext = selectedCandidates
     .map((c, idx) => {
-      const rawExpanded = idx < 2 ? getExpandedSectionText(c.chunk, 1) : { text: c.chunk.text, pageEnd: c.chunk.pageEnd };
-      const maxChars = idx < 2 ? 2200 : 1100;
+      const rawExpanded =
+        idx < 3
+          ? getExpandedSectionText(c.chunk, isComplexQuery ? 2 : 1)
+          : { text: c.chunk.text, pageEnd: c.chunk.pageEnd };
+      const maxChars = idx < 3 ? 2800 : 1800;
       const bodyText =
         rawExpanded.text.length > maxChars
           ? `${rawExpanded.text.slice(0, maxChars).trim()}...`
@@ -2025,8 +2226,9 @@ COMMERCIAL, EXCEL & STRUCTURED DOCUMENT EXTRACTION RULES:
 
 STRICT GROUNDING RULES:
 1. Answer EXCLUSIVELY from retrieved EVIDENCE passages and attached images. Never fabricate numbers, GSTINs, totals, dates, or citations.
-2. If the evidence does NOT contain sufficient information, state verbatim: "The uploaded documents do not contain sufficient evidence to answer this question.", set "informationFound": false, and keep "confidenceScore" <= 0.25.
-3. Every citation MUST use a real DOC_ID, DOCUMENT, PAGE_NUMBER, SECTION_TITLE, and CHUNK_ID from the provided EVIDENCE (keep citation "excerpt" concise, <= 120 characters).`
+2. For complex multi-document, multi-sheet, or calculation questions: break your answer into clear labeled sections, double-check all sums/subtotals/taxes/balance due/discrepancies step by step before writing the final value, and include a clear comparison Markdown table when comparing across sheets or documents.
+3. If the evidence does NOT contain sufficient information, state verbatim: "The uploaded documents do not contain sufficient evidence to answer this question.", set "informationFound": false, and keep "confidenceScore" <= 0.25.
+4. Every citation MUST use a real DOC_ID, DOCUMENT, PAGE_NUMBER, SECTION_TITLE, and CHUNK_ID from the provided EVIDENCE (keep citation "excerpt" concise, <= 120 characters).`
     : `You are ApexEng AI, a senior engineering document intelligence and RAG architect assistant.
 Query Mode: ${params.queryMode || 'Comprehensive Answer'}
 Detected Technical Subject: ${qu.technicalSubject}
@@ -2058,8 +2260,9 @@ RESPONSE CLARITY, GROUNDING & SEPARATION OF THEORY VS EQUATIONS:
 
 STRICT GROUNDING RULES:
 1. Answer EXCLUSIVELY from retrieved EVIDENCE passages and attached images. Never fabricate facts, equations, units, figure numbers, or citations.
-2. If the evidence does NOT contain sufficient technical information to answer the question, state verbatim: "The uploaded documents do not contain sufficient evidence to answer this question.", set "informationFound": false, and keep "confidenceScore" <= 0.25.
-3. Every citation MUST use a real DOC_ID, DOCUMENT, PAGE_NUMBER, SECTION_TITLE, and CHUNK_ID from the provided EVIDENCE (keep citation "excerpt" concise, <= 120 characters). When an answer draws from multiple schematic blocks or quadrants, include a citation entry for EACH relevant schematic block/quadrant EVIDENCE passage used.`;
+2. For complex multi-part, cross-page, or cross-document engineering questions: address EVERY sub-question explicitly in order, show step-by-step derivations and substituted numerical calculations cleanly, verify units consistently, and use a structured comparison Markdown table where appropriate.
+3. If the evidence does NOT contain sufficient technical information to answer the question, state verbatim: "The uploaded documents do not contain sufficient evidence to answer this question.", set "informationFound": false, and keep "confidenceScore" <= 0.25.
+4. Every citation MUST use a real DOC_ID, DOCUMENT, PAGE_NUMBER, SECTION_TITLE, and CHUNK_ID from the provided EVIDENCE (keep citation "excerpt" concise, <= 120 characters). When an answer draws from multiple schematic blocks or quadrants, include a citation entry for EACH relevant schematic block/quadrant EVIDENCE passage used.`;
 
   const promptParts: Array<Record<string, unknown>> = [];
   for (const img of attachedImages) {
@@ -2079,8 +2282,10 @@ STRICT GROUNDING RULES:
 
   const genStart = Date.now();
   const preferredGenModel =
-    attachedImages.length > 0 && hasImageTargetDoc
-      ? config.geminiFallbackModels.find((m) => /^gemini-2\.5-flash$/i.test(m)) || config.geminiVisionModel
+    (attachedImages.length > 0 && hasImageTargetDoc) || isComplexQuery
+      ? config.geminiFallbackModels.find((m) => /^gemini-2\.5-flash$/i.test(m)) ||
+        config.geminiFallbackModels.find((m) => /^gemini-3-flash$/i.test(m)) ||
+        config.geminiVisionModel
       : attachedImages.length > 0
         ? config.geminiVisionModel
         : config.geminiModel;
@@ -2168,7 +2373,7 @@ STRICT GROUNDING RULES:
     let primaryPageStart = selectedCandidates[0]?.chunk.pageNumber ?? 1;
     let primaryPageEnd = selectedCandidates[0]?.chunk.pageEnd ?? primaryPageStart;
 
-    for (let idx = 0; idx < Math.min(4, selectedCandidates.length); idx++) {
+    for (let idx = 0; idx < Math.min(8, selectedCandidates.length); idx++) {
       const c = selectedCandidates[idx];
       if (classifyCandidateRole(c.chunk, roleOptions).excluded && hasBodyEvidence) {
         continue;
@@ -2411,7 +2616,7 @@ STRICT GROUNDING RULES:
         {
           systemInstruction,
           temperature: 0.1,
-          maxOutputTokens: 4096,
+          maxOutputTokens: isComplexQuery ? 6144 : 4096,
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,

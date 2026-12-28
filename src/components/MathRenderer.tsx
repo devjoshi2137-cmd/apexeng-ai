@@ -44,7 +44,7 @@ function repairCorruptedLatex(raw: string): string {
     .replace(/\t(ext(?:bf|it|rm|tt)?|imes|heta|au|o|an|riangle|op|ilde)\b/g, '\\t$1')
     .replace(/\t(ext\{)/g, '\\t$1')
     .replace(/\f(rac|orall)\b/g, '\\f$1')
-    .replace(/\x08(eta|ar|egin|inom)\b/g, '\\b$1')
+    .replace(/\x08(eta|ar|egin|inom|oldsymbol|f)\b/g, '\\b$1')
     .replace(/\r(ho|ightarrow|lap|aise)\b/g, '\\r$1')
     .replace(/\n(abla|eq|u|ot)\b/g, '\\n$1');
 
@@ -55,7 +55,7 @@ function repairCorruptedLatex(raw: string): string {
     .replace(/\\?r?lap\{([^}]*)\}/g, '$1')
     .replace(/\\?l?lap\{([^}]*)\}/g, '$1')
     .replace(/\\?(?:r?aise|l?ower)-?\d*(?:\.\d+)?(?:ex|pt|em|px)?/g, '')
-    .replace(/\\?(?:r?lap|l?lap|ot)\b/g, '');
+    .replace(/(?:\\(?:rlap|llap|not)|(?:\b|^)(?:rlap|llap))\b/g, '');
 
   // Repair orphaned "ext{...}" / "ext..." caused when "\t" was already stripped by an upstream parser
   s = s
@@ -259,6 +259,8 @@ export function renderInlineWithMath(segment: string): React.ReactNode {
       ) {
         return part
       .replace(/([\dA-Za-z]\s*)[\u0326\u2126]/g, '$1\u03A9')
+      .replace(/\\boldsymbol\{([^}]+)\}/g, '$1')
+      .replace(/\\boldsymbol\s*/g, '')
       .replace(/\\Omega\b/g, '\u03A9')
       .replace(/\\omega\b/g, '\u03C9')
       .replace(/\\mu\b/g, '\u00B5')
@@ -307,6 +309,8 @@ export function renderInlineWithMath(segment: string): React.ReactNode {
 
     return part
       .replace(/([\dA-Za-z]\s*)[\u0326\u2126]/g, '$1\u03A9')
+      .replace(/\\boldsymbol\{([^}]+)\}/g, '$1')
+      .replace(/\\boldsymbol\s*/g, '')
       .replace(/\\Omega\b/g, '\u03A9')
       .replace(/\\omega\b/g, '\u03C9')
       .replace(/\\mu\b/g, '\u00B5')

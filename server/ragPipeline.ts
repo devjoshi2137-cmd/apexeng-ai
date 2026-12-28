@@ -2706,7 +2706,7 @@ STRICT GROUNDING RULES:
         .replace(/\t(ext(?:bf|it|rm|tt)?|imes|heta|au|o|an|riangle)\b/g, '\\t$1')
         .replace(/\t(ext\{)/g, '\\t$1')
         .replace(/\f(rac|orall)\b/g, '\\f$1')
-        .replace(/\x08(eta|ar|egin|inom)\b/g, '\\b$1')
+        .replace(/\x08(eta|ar|egin|inom|oldsymbol|f)\b/g, '\\b$1')
         .replace(/\r(ho|ightarrow|lap|aise)\b/g, '\\r$1')
         .replace(/\\?r?lap\{\\?r?aise[^\n$]*?\{\\?n?ot\}[^\n$]*?\{>\}\}/g, ' \\ll ')
         .replace(/\\?r?lap\{\\?r?aise[^\n$]*?\{\\?n?ot\}[^\n$]*?\{<\}\}/g, ' \\gg ')

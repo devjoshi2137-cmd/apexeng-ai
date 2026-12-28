@@ -160,14 +160,16 @@ STRICT INSTRUCTIONS:
     new Set([
       ...(isPrecisionSchematic
         ? [
-            config.geminiFallbackModels.find((m) => /^gemini-2\.5-flash$/i.test(m)) || 'gemini-2.5-flash',
+            config.geminiFallbackModels.find((m) => /^gemini-3\.5-flash$/i.test(m)) || 'gemini-3.5-flash',
+            'gemini-flash-latest',
           ]
         : []),
       config.geminiVisionModel,
       ...config.geminiFallbackModels.filter((m) => m !== config.geminiVisionModel),
       'gemini-3.5-flash-lite',
+      'gemini-flash-latest',
     ])
-  ).filter((m) => !/^gemini-2\.0-flash(?:-exp)?$/i.test(m));
+  ).filter((m) => !/^gemini-(?:2\.0|2\.5|3-flash$|omni-)/i.test(m));
 
   let lastErr: unknown;
   for (const model of candidates) {

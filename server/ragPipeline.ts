@@ -748,6 +748,17 @@ export function fuseWithRRF(
 }
 
 let cachedWorkingGenModel: string | null = null;
+const deadOrQuotaZeroModels = new Set<string>();
+const throttledModelUntil = new Map<string, number>();
+
+function isDiscontinuedOrUnusableModel(model: string): boolean {
+  return (
+    deadOrQuotaZeroModels.has(model) ||
+    /^gemini-(?:2\.0|2\.5)-/i.test(model) ||
+    /^gemini-3-flash$/i.test(model) ||
+    /^gemini-omni-/i.test(model)
+  );
+}
 
 async function generateContentWithModelFallback(
   preferredModel: string,
@@ -756,28 +767,41 @@ async function generateContentWithModelFallback(
   timeoutOverrideMs?: number
 ): Promise<{ text: string; modelUsed: string }> {
   const ai = getGeminiClient();
-  const activeDefaults = ['gemini-3.5-flash-lite', 'gemini-3-flash', 'gemini-2.5-flash'];
+  const activeDefaults = [
+    'gemini-3.5-flash-lite',
+    'gemini-flash-latest',
+    'gemini-flash-lite-latest',
+    'gemini-3.1-flash-lite',
+    'gemini-3.5-flash',
+  ];
   const rawList = [
-    preferredModel,
-    ...(cachedWorkingGenModel && preferredModel === config.geminiModel ? [cachedWorkingGenModel] : []),
+    ...(cachedWorkingGenModel && !isDiscontinuedOrUnusableModel(cachedWorkingGenModel)
+      ? [cachedWorkingGenModel]
+      : []),
+    ...(isDiscontinuedOrUnusableModel(preferredModel) ? [] : [preferredModel]),
     ...config.geminiFallbackModels,
     ...activeDefaults,
   ];
-  const candidates = Array.from(new Set(rawList.filter(Boolean)));
-  const nonDeprecated = candidates.filter((m) => !/^gemini-2\.0-flash(?:-exp)?$/i.test(m));
-  let orderedCandidates = (nonDeprecated.length > 0 ? nonDeprecated : candidates).slice(0, 3);
+  const now = Date.now();
+  const uniqueHealthy = Array.from(new Set(rawList.filter((m) => m && !isDiscontinuedOrUnusableModel(m))));
+  // Sort temporarily cooled-down models behind immediately ready models instead of skipping all models
+  const nonThrottled = uniqueHealthy.filter((m) => (throttledModelUntil.get(m) || 0) <= now);
+  const throttled = uniqueHealthy.filter((m) => (throttledModelUntil.get(m) || 0) > now);
+  let orderedCandidates = [...nonThrottled, ...throttled].slice(0, 5);
 
   let lastErr: unknown;
   let errorsByModel: string[] = [];
+  const totalBudgetMs = Math.max(25000, Math.min(48000, (timeoutOverrideMs ?? config.geminiTimeoutMs) * 2.2));
+  const loopStartedAt = Date.now();
 
   for (let pass = 0; pass < 2; pass++) {
     errorsByModel = [];
     for (const model of orderedCandidates) {
-      const effectiveConfig: Record<string, unknown> = /^gemini-2\.5-/i.test(model)
-        ? { thinkingConfig: { thinkingBudget: 0 }, ...generationConfig }
-        : { ...generationConfig };
+      if (Date.now() - loopStartedAt >= totalBudgetMs) break;
+      const effectiveConfig: Record<string, unknown> = { ...generationConfig };
       try {
-        const timeoutMs = timeoutOverrideMs ?? config.geminiTimeoutMs;
+        const remainingBudget = Math.max(6000, totalBudgetMs - (Date.now() - loopStartedAt));
+        const timeoutMs = Math.min(timeoutOverrideMs ?? config.geminiTimeoutMs, 15000, remainingBudget);
         const response = await Promise.race([
           ai.models.generateContent({
             model,
@@ -795,12 +819,18 @@ async function generateContentWithModelFallback(
         if (!rawOutText) {
           throw new Error(`Gemini model "${model}" returned an empty response body.`);
         }
+        throttledModelUntil.delete(model);
         cachedWorkingGenModel = model;
         return { text: rawOutText, modelUsed: model };
       } catch (err) {
         lastErr = err;
         const msg = err instanceof Error ? err.message : String(err);
-        errorsByModel.push(`${model}: ${msg.slice(0, 180)}`);
+        if (/404|not found|no longer available/i.test(msg) || (/429|RESOURCE_EXHAUSTED|quota/i.test(msg) && /omni|limit:\s*0/i.test(msg))) {
+          deadOrQuotaZeroModels.add(model);
+        } else if (/503|504|DEADLINE_EXCEEDED|UNAVAILABLE|timed out/i.test(msg)) {
+          throttledModelUntil.set(model, Date.now() + 45000);
+        }
+        errorsByModel.push(`${model}: ${msg.slice(0, 140)}`);
 
         // Some models reject `systemInstruction`, `responseMimeType`, `thinkingConfig`, or strict schemas (`400 INVALID_ARGUMENT`);
         // retry immediately on the same model without those unsupported parameters.
@@ -862,8 +892,8 @@ async function generateContentWithModelFallback(
       }
     }
 
-    // If all candidates failed with 404, dynamically discover currently active Flash/Pro models via models.list()
-    if (pass === 0 && /404|not found/i.test(errorsByModel.join(' '))) {
+    // If candidates failed with 404 or all throttled cleanly within budget, discover stable non-omni Flash models via models.list()
+    if (pass === 0 && Date.now() - loopStartedAt < totalBudgetMs - 8000 && /404|not found/i.test(errorsByModel.join(' '))) {
       try {
         const pager = await ai.models.list({ config: { pageSize: 50 } });
         const discovered: string[] = [];
@@ -874,7 +904,8 @@ async function generateContentWithModelFallback(
             shortName &&
             /gemini/i.test(shortName) &&
             /flash/i.test(shortName) &&
-            !/image|tts|robotics|audio|live|computer|custom|native/i.test(shortName) &&
+            !/omni|image|tts|robotics|audio|live|computer|custom|native|lite-preview|exp/i.test(shortName) &&
+            !isDiscontinuedOrUnusableModel(shortName) &&
             (actions.length === 0 || actions.includes('generateContent')) &&
             !orderedCandidates.includes(shortName)
           ) {
@@ -882,8 +913,20 @@ async function generateContentWithModelFallback(
           }
         }
         if (discovered.length > 0) {
-          discovered.sort((a, b) => b.localeCompare(a));
-          orderedCandidates = [...discovered, ...orderedCandidates];
+          const rankScore = (m: string) =>
+            m === 'gemini-3.5-flash-lite'
+              ? 100
+              : m === 'gemini-flash-latest'
+                ? 95
+                : m === 'gemini-flash-lite-latest'
+                  ? 90
+                  : m === 'gemini-3.5-flash'
+                    ? 85
+                    : m.includes('3.1-flash')
+                      ? 80
+                      : 50;
+          discovered.sort((a, b) => rankScore(b) - rankScore(a) || b.localeCompare(a));
+          orderedCandidates = [...discovered.slice(0, 4), ...orderedCandidates].slice(0, 5);
           continue;
         }
       } catch (listErr) {
@@ -892,19 +935,20 @@ async function generateContentWithModelFallback(
     }
 
     const combinedErrText = errorsByModel.join(' | ');
-    if (pass === 0 && /429|RESOURCE_EXHAUSTED|503/i.test(combinedErrText)) {
+    if (pass === 0 && Date.now() - loopStartedAt < totalBudgetMs - 6000 && /429|RESOURCE_EXHAUSTED|503|504/i.test(combinedErrText)) {
       const retryMatch = combinedErrText.match(/retry in\s*([\d.]+)s/i);
       const waitMs = retryMatch
-        ? Math.min(6000, Math.max(1500, Math.ceil(parseFloat(retryMatch[1]) * 1000)))
-        : 2500;
+        ? Math.min(3000, Math.max(800, Math.ceil(parseFloat(retryMatch[1]) * 1000)))
+        : 1500;
       await new Promise((resolve) => setTimeout(resolve, waitMs));
       continue;
     }
     break;
   }
 
-  const msg = errorsByModel.length > 0 ? errorsByModel.join(' || ') : lastErr instanceof Error ? lastErr.message : String(lastErr);
-  throw new Error(`Gemini generation failed across configured models: ${msg}`);
+  const detailedMsg = errorsByModel.length > 0 ? errorsByModel.join(' || ') : lastErr instanceof Error ? lastErr.message : String(lastErr);
+  console.warn('[Gemini Fallback Exhausted]', detailedMsg);
+  throw new Error('Gemini models are temporarily busy or rate-limited.');
 }
 
 async function rerankCandidatesWithGemini(
@@ -2497,9 +2541,9 @@ STRICT GROUNDING RULES:
   const genStart = Date.now();
   const preferredGenModel =
     (attachedImages.length > 0 && hasImageTargetDoc) || isComplexQuery
-      ? config.geminiFallbackModels.find((m) => /^gemini-2\.5-flash$/i.test(m)) ||
-        config.geminiFallbackModels.find((m) => /^gemini-3-flash$/i.test(m)) ||
-        config.geminiVisionModel
+      ? config.geminiFallbackModels.find((m) => /^gemini-3\.5-flash$/i.test(m)) ||
+        config.geminiFallbackModels.find((m) => /^gemini-flash-latest$/i.test(m)) ||
+        config.geminiModel
       : attachedImages.length > 0
         ? config.geminiVisionModel
         : config.geminiModel;
@@ -2565,9 +2609,43 @@ STRICT GROUNDING RULES:
       .replace(/[\u20d0-\u20ff\u2500-\u257f\uf000-\uf8ff]+/g, ' ')
       .replace(/([a-z])-\s+([a-z])/g, '$1$2')
       .replace(/\.{4,}/g, ' ')
-      .replace(isCommercialDomain ? /[ \t]+/g : /\|/g, ' ')
-      .replace(/\s+/g, ' ')
+      .replace(/\r\n/g, '\n')
+      .replace(/[^\S\n]+/g, ' ')
+      .replace(/\n{3,}/g, '\n\n')
       .trim();
+
+  const formatChunkMarkdownTablesAndText = (raw: string): { tableBlock: string; proseText: string } => {
+    const cleanedLines = cleanPdfTextForDisplay(raw)
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const tableRows: string[] = [];
+    const proseLines: string[] = [];
+    for (const line of cleanedLines) {
+      if (line.includes(' | ')) {
+        const cols = line.split(/\s*\|\s*/).map((c) => c.trim()).filter(Boolean);
+        if (cols.length >= 2) {
+          // If row looks like "Key: Val | Key2: Val2", emit clean bullet lines; if >= 3 tabular columns, format as Markdown table row
+          if (cols.length >= 3 && !cols.every((c) => /^[A-Za-z0-9\s./()-]+:\s+\S/.test(c))) {
+            tableRows.push(`| ${cols.join(' | ')} |`);
+          } else {
+            proseLines.push(`- ${cols.join(' — ')}`);
+          }
+          continue;
+        }
+      }
+      proseLines.push(line);
+    }
+    let tableBlock = '';
+    if (tableRows.length >= 2) {
+      const colCount = Math.max(2, (tableRows[0].match(/\|/g) || []).length - 1);
+      const separator = `| ${Array(colCount).fill('---').join(' | ')} |`;
+      tableBlock = [tableRows[0], separator, ...tableRows.slice(1)].join('\n');
+    } else if (tableRows.length === 1) {
+      proseLines.push(tableRows[0].replace(/^\|\s*|\s*\|$/g, ''));
+    }
+    return { tableBlock, proseText: proseLines.join('\n') };
+  };
 
   const buildExtractiveSummaryResponse = (statusNote?: string) => {
     const stopWords = new Set(['what', 'which', 'where', 'when', 'does', 'that', 'this', 'with', 'from', 'have', 'about', 'into', 'explain', 'define', 'describe', 'detailed', 'theory']);
@@ -2595,7 +2673,12 @@ STRICT GROUNDING RULES:
 
       // Expand the primary topic chunks so full multi-paragraph sections across page breaks are included
       const expanded = idx === 0 ? getExpandedSectionText(c.chunk, 2) : { text: c.chunk.text, pageEnd: c.chunk.pageEnd };
-      const cleanedText = cleanPdfTextForDisplay(expanded.text);
+      const { tableBlock, proseText } = formatChunkMarkdownTablesAndText(expanded.text);
+      const cleanedText = proseText.replace(/\n+/g, ' ').trim();
+
+      if (tableBlock && (focusModeKey === 'table_value' || isCommercialDomain || c.chunk.contentType === 'table')) {
+        sections.push(`\n**Extracted Table — Page ${c.chunk.pageNumber} (${c.chunk.docName})**\n\n${tableBlock}`);
+      }
 
       // Extract distinct formulas/equations cleanly so Theory stays clean & separate
       const rawSentences = cleanedText
@@ -3144,7 +3227,7 @@ STRICT GROUNDING RULES:
         details: { mode: 'extractive-fallback-grounding' },
       };
       const synth = buildExtractiveSummaryResponse(
-        `Gemini synthesis fell back to grounded extractive evidence (${msg}).`
+        'AI synthesis service is temporarily busy — displaying cleanly formatted, document-grounded evidence directly.'
       );
       const cal = computeCalibratedConfidence({
         query: params.prompt,
@@ -3156,7 +3239,10 @@ STRICT GROUNDING RULES:
         informationFound: hasBodyEvidence,
         hasBodyEvidence,
       });
-      const combinedFallback = [fallbackNotice, `Gemini synthesis fallback active (${msg}).`]
+      const combinedFallback = [
+        fallbackNotice,
+        'AI narrative synthesis temporarily busy under high demand — displaying grounded document evidence & structured tables.',
+      ]
         .filter(Boolean)
         .join(' ');
       return {

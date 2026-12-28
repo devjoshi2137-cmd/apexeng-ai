@@ -1800,12 +1800,30 @@ export async function runHybridRAGQuery(params: {
         .replace(/\s+/g, ' ')
         .trim();
       const candSample = candWords.slice(0, 180);
+      const candTail = candWords.slice(-180);
       const isNearDup = deduped.some((kept) => {
         if (kept.chunk.docId !== cand.chunk.docId) return false;
         const keptWords = kept.chunk.text.toLowerCase().replace(/\s+/g, ' ').trim();
-        if (candSample.length >= 60 && keptWords.includes(candSample)) return true;
+        if (candWords === keptWords) return true;
+        // Require BOTH start and end snippets to be contained so sliding-window overlaps aren't dropped
+        if (
+          candSample.length >= 60 &&
+          candTail.length >= 60 &&
+          keptWords.includes(candSample) &&
+          keptWords.includes(candTail)
+        ) {
+          return true;
+        }
         const keptSample = keptWords.slice(0, 180);
-        if (keptSample.length >= 60 && candWords.includes(keptSample)) return true;
+        const keptTail = keptWords.slice(-180);
+        if (
+          keptSample.length >= 60 &&
+          keptTail.length >= 60 &&
+          candWords.includes(keptSample) &&
+          candWords.includes(keptTail)
+        ) {
+          return true;
+        }
         return false;
       });
       if (!isNearDup) {
@@ -1911,10 +1929,19 @@ export async function runHybridRAGQuery(params: {
     }
   }
 
-  // Ensure cross-document and multi-sheet Excel diversity so complex multi-source questions cover every matching doc/sheet
-  if (rrfOutcome.fused.length > 0 && (targetDocs.length > 1 || hasSpreadsheetTargetDoc)) {
+  // Ensure cross-document, multi-sheet Excel, and mixed-PDF (page + content-type) diversity so complex questions cover every relevant source
+  const hasMixedContentTypes =
+    rrfOutcome.fused.length > 1 &&
+    new Set(rrfOutcome.fused.map((c) => c.chunk.contentType)).size > 1;
+  if (
+    rrfOutcome.fused.length > 0 &&
+    (targetDocs.length > 1 || hasSpreadsheetTargetDoc || isComplexQuery || qu.needsVisualEvidence || hasMixedContentTypes)
+  ) {
+    const maxDiversified = Math.max(effectiveTopN, isComplexQuery || targetDocs.length > 1 || hasMixedContentTypes ? 12 : effectiveTopN);
     const selectedIds = new Set(selectedCandidates.map((c) => c.chunk.id));
     const additions: FusedCandidate[] = [];
+
+    // 1. Guarantee at least one top hit per selected document
     for (const d of targetDocs) {
       if (!selectedCandidates.some((c) => c.chunk.docId === d.id)) {
         const hit = rrfOutcome.fused.find((c) => c.chunk.docId === d.id);
@@ -1924,25 +1951,40 @@ export async function runHybridRAGQuery(params: {
         }
       }
     }
-    if (hasSpreadsheetTargetDoc) {
-      const seenSheets = new Set(
-        selectedCandidates
-          .filter((c) => targetDocs.some((d) => d.id === c.chunk.docId && d.fileKind === 'spreadsheet'))
-          .map((c) => `${c.chunk.docId}:${c.chunk.pageNumber}`)
-      );
+
+    // 2. Guarantee distinct content types (diagrams, images, tables, OCR, text) are represented on mixed PDFs
+    if (hasMixedContentTypes || qu.needsVisualEvidence) {
+      const coveredTypes = new Set(selectedCandidates.map((c) => c.chunk.contentType));
       for (const c of rrfOutcome.fused) {
-        if (additions.length + selectedCandidates.length >= Math.max(effectiveTopN, 12)) break;
-        const isSpread = targetDocs.some((d) => d.id === c.chunk.docId && d.fileKind === 'spreadsheet');
-        const key = `${c.chunk.docId}:${c.chunk.pageNumber}`;
-        if (isSpread && !seenSheets.has(key) && !selectedIds.has(c.chunk.id)) {
-          seenSheets.add(key);
+        if (additions.length + selectedCandidates.length >= maxDiversified) break;
+        if (!coveredTypes.has(c.chunk.contentType) && !selectedIds.has(c.chunk.id)) {
+          coveredTypes.add(c.chunk.contentType);
           selectedIds.add(c.chunk.id);
           additions.push(c);
         }
       }
     }
+
+    // 3. Guarantee distinct sheets (spreadsheets) and distinct pages across mixed PDFs on complex queries
+    if (hasSpreadsheetTargetDoc || isComplexQuery || hasMixedContentTypes) {
+      const seenDocPages = new Set(
+        selectedCandidates.map((c) => `${c.chunk.docId}:${c.chunk.pageNumber}`)
+      );
+      for (const c of rrfOutcome.fused) {
+        if (additions.length + selectedCandidates.length >= maxDiversified) break;
+        const isSpread = targetDocs.some((d) => d.id === c.chunk.docId && d.fileKind === 'spreadsheet');
+        if (!isSpread && !isComplexQuery && !hasMixedContentTypes) continue;
+        const key = `${c.chunk.docId}:${c.chunk.pageNumber}`;
+        if (!seenDocPages.has(key) && !selectedIds.has(c.chunk.id)) {
+          seenDocPages.add(key);
+          selectedIds.add(c.chunk.id);
+          additions.push(c);
+        }
+      }
+    }
+
     if (additions.length > 0) {
-      selectedCandidates = [...selectedCandidates, ...additions].slice(0, Math.max(effectiveTopN, 12));
+      selectedCandidates = [...selectedCandidates, ...additions].slice(0, maxDiversified);
     }
   }
 
@@ -2007,9 +2049,17 @@ export async function runHybridRAGQuery(params: {
     }
   }
 
-  // If user asked a visual/schematic question and fewer than 3 images are attached,
-  // lazily render/attach the top cited page or standalone overview schematic so Gemini Vision sees both global wiring & zoomed tiles!
-  if (attachedImages.length < 3 && (qu.needsVisualEvidence || hasImageTargetDoc)) {
+  // If fewer than 3 images are attached and visual/diagram/mixed evidence exists,
+  // lazily attach matching page PNGs (or on-demand renders) so Gemini Vision sees both diagrams and commercial/technical pages together.
+  const hasVisualChunkInSelection = selectedCandidates.some(
+    (c) =>
+      c.chunk.contentType === 'diagram' ||
+      c.chunk.contentType === 'image' ||
+      c.chunk.contentType === 'ocr_text' ||
+      Boolean(c.chunk.imageId)
+  );
+  if (attachedImages.length < 3 && (qu.needsVisualEvidence || hasImageTargetDoc || hasVisualChunkInSelection)) {
+    let onDemandRendersUsed = 0;
     for (const c of selectedCandidates) {
       if (attachedImages.length >= 4) break;
       const docMeta = targetDocs.find((d) => d.id === c.chunk.docId);
@@ -2027,7 +2077,6 @@ export async function runHybridRAGQuery(params: {
       const pageFileName = `page-${c.chunk.pageNumber}.png`;
       let buf = storage.readAssetBuffer(c.chunk.docId, pageFileName);
       if (!buf) {
-        const docMeta = targetDocs.find((d) => d.id === c.chunk.docId);
         const fileBuf = docMeta ? storage.readPdfBuffer(docMeta.storedFileName) : null;
         if (fileBuf && docMeta) {
           try {
@@ -2035,9 +2084,15 @@ export async function runHybridRAGQuery(params: {
               const { extractStandaloneImageAsset } = await import('./pdfMultimodal.js');
               await extractStandaloneImageAsset(fileBuf, c.chunk.docId, docMeta.name);
               buf = storage.readAssetBuffer(c.chunk.docId, pageFileName);
-            } else if (attachedImages.length === 0) {
+            } else if (
+              attachedImages.length === 0 ||
+              (isComplexQuery &&
+                onDemandRendersUsed < 2 &&
+                (c.chunk.contentType === 'diagram' || c.chunk.contentType === 'image' || c.chunk.contentType === 'ocr_text'))
+            ) {
               const { renderSinglePageForVisionOnDemand } = await import('./pdfMultimodal.js');
               buf = await renderSinglePageForVisionOnDemand(fileBuf, c.chunk.docId, c.chunk.pageNumber);
+              if (buf) onDemandRendersUsed++;
             }
           } catch (lazyErr) {
             console.warn(
@@ -2163,6 +2218,23 @@ export async function runHybridRAGQuery(params: {
   if (!isCommercialDomain && selectedCandidates.some((c) => isCommercialOrTransactionalText(c.chunk.text))) {
     isCommercialDomain = true;
   }
+  const hasTechnicalOrVisualEvidence =
+    !isCommercialDomain ||
+    attachedImages.length > 0 ||
+    hasImageTargetDoc ||
+    qu.needsVisualEvidence ||
+    qu.wantsEquations ||
+    selectedCandidates.some(
+      (c) =>
+        c.chunk.contentType === 'diagram' ||
+        c.chunk.contentType === 'image' ||
+        c.chunk.contentType === 'ocr_text' ||
+        (!isCommercialOrTransactionalText(c.chunk.text) &&
+          /(?:theorem|law|equation|conduction|convection|radiation|voltage|resistor|regulator|comparator|circuit|watt|kelvin|thermal|formula|derive|katex)/i.test(
+            c.chunk.text
+          ))
+    );
+  const isMixedCombinedEvidence = isCommercialDomain && hasTechnicalOrVisualEvidence;
 
   // Stage 8: Compact Grounded Multimodal Answer Generation
   const corpusContext = selectedCandidates
@@ -2202,67 +2274,60 @@ ${bodyText}`;
           .join('\n')}\n`
       : '';
 
-  const systemInstruction = isCommercialDomain
-    ? `You are ApexEng AI, a senior engineering, commercial, financial, and spreadsheet document intelligence assistant.
+  const commercialInstructionBlock = isCommercialDomain
+    ? `\nCOMMERCIAL, EXCEL & STRUCTURED DOCUMENT EXTRACTION RULES:
+- Handle Excel sheets, CSVs, E-Way Bills, Tax/Commercial Invoices, Purchase Orders (POs), Payment Receipts, Credit/Debit/Office Memos, and Bills of Exchange accurately.
+- When tabular rows, BOMs, or commercial line items exist in EVIDENCE, ALWAYS present a clean Markdown table (\`| Col1 | Col2 | ... |\`) with exact quantities, part/HSN/SAC codes, unit rates, taxes (CGST/SGST/IGST/VAT), discounts, and totals.
+- For **Bills of Exchange**: explicitly extract Drawer, Drawee, Acceptor, Payee, Bill/Draft No., Date of Drawing, Tenor/Usance, Maturity/Due Date, Principal Amount (figures & words), Currency, and Payable At.
+- For **E-Way Bills**: explicitly extract EWB No., Generated/Valid Upto timestamps, Supply Type, Document No./Date, Supplier & Recipient GSTIN, Dispatch & Delivery places, Mode, Transporter ID, Vehicle No., Distance (km), HSN, Taxable Value, Tax breakup, and Total Value.
+- For **Invoices / Purchase Orders / Receipts / Memos**: explicitly list Invoice/PO/Receipt/Memo No., Date, Vendor/Seller & Buyer/Recipient details, Payment Mode/Terms/UTR, Adjustment Reason (Memos), Subtotal, Taxes, Grand Total, and Balance Due.
+- NEVER wrap currency values like ₹1,250.00 or $1,250.00 inside $...$ LaTeX delimiters — write currency plainly as "$1,250.00" or "₹1,250.00" or "USD 1,250.00".`
+    : '';
+
+  const engineeringInstructionBlock = hasTechnicalOrVisualEvidence
+    ? `\nENGINEERING THEORY, SCHEMATICS & EQUATIONS RULES:
+- Expand definitions, physical mechanisms, operating principles, design ratings, boundary conditions, and engineering implications found in EVIDENCE cleanly under **### Detailed Concepts & Key Principles**.
+- For schematic diagrams, circuits, P&IDs, and flow diagrams: explicitly detail the visible components/designators, exact IC pin numbers, op-amp/comparator (-) vs (+) inputs, pin/port/pipe connections, junctions, switches/valves, signal or flow paths, and electrical or process ratings directly observed in the schematic evidence. Distinguish connected T-junctions/dots from non-connected crossovers, verify literal net labels at wire endpoints, and trace every intermediate node or component in sequence.
+- Put ALL relevant mathematical/engineering/financial calculation formulas in the dedicated structured "equations" array (separate from theory prose! For schematics with voltage dividers, linear regulator feedback networks like LM1117, comparator thresholds, power dissipation, thermal resistance, or quantitative commercial reconciliations, include the governing equations with clean LaTeX math and substituted values; only return "equations": [] for purely qualitative non-quantitative queries):
+  - "name": concise equation name or number (e.g., "LM1117 Output Voltage Equation" or "Fourier's Law of Heat Conduction")
+  - "formula": valid LaTeX math (no outer $...$ wrappers) formatted for KaTeX rendering — use \\frac{}{} for fractions, proper Greek symbols (\\Delta, \\sigma, \\alpha, \\rho, \\partial, \\nabla), and subscripts/superscripts
+  - "meaning": plain-English explanation of what the equation calculates AND every variable with its standard engineering units using clean inline $...$ KaTeX notation
+  - "sourcePage": exact "Page N"
+- Use clean inline LaTeX delimiters ($...$) whenever writing mathematical symbols or derivatives inside prose (e.g., $\\partial T / \\partial t$, $\\Delta T$, $V_{\\text{out}}$), NEVER raw TeX box positioning macros (\\rlap, \\llap, \\raise, \\lower, \\kern).`
+    : '';
+
+  const mixedSynthesisBlock =
+    isMixedCombinedEvidence || isComplexQuery || targetDocs.length > 1
+      ? `\nCROSS-PAGE & COMBINED-DOCUMENT SYNTHESIS RULES:
+- When a combined PDF or multi-file set mixes related invoices, Purchase Orders, E-Way Bills, Bills of Exchange, Excel/BOM tables, schematic diagrams, and technical specs across pages, EXPLICITLY connect the entities across pages (e.g., matching PO/Invoice part numbers & quantities to schematic designators U1/IC3/R14/R15, E-Way Bill dispatch/doc references, Bill of Exchange payment/maturity terms, and technical/thermal ratings).
+- Address EVERY sub-question explicitly in clear labeled sections, double-check all numerical sums, tax calculations, circuit formulas, and cross-page consistency/discrepancies step by step, and include a clear comparison Markdown table when reconciling across pages or documents.`
+      : '';
+
+  const systemInstruction = `You are ApexEng AI, a senior engineering, multimodal schematic, commercial, and spreadsheet document intelligence assistant.
 Query Mode: ${params.queryMode || 'Comprehensive Answer'}
 Detected Subject: ${qu.technicalSubject}
 
-COMMERCIAL, EXCEL & STRUCTURED DOCUMENT EXTRACTION RULES:
-- Answer thoroughly and directly using ONLY the retrieved spreadsheet/document EVIDENCE passages (and any attached document/scan images).
-- Handle Excel sheets, CSVs, E-Way Bills, Tax/Commercial Invoices, Purchase Orders (POs), Payment Receipts, Credit/Debit/Office Memos, and Bills of Exchange accurately.
+RESPONSE CLARITY & STRUCTURE RULES:
+- Answer the user's question thoroughly and directly using ONLY retrieved EVIDENCE passages and attached page/diagram images.
+- NEVER copy or repeat textbook title pages, copyright notices, or permission clauses unless explicitly asked for publication metadata.
 - Structure "answer" cleanly in Markdown:
-  ## Document Summary & Key Extracted Details
-  (Direct summary answering "${params.prompt}" with exact document numbers, parties, GSTIN/Tax IDs, dates, validity/maturity dates, transport/vehicle info, totals, and references cited cleanly like (Page 1) where Page N corresponds to PDF page N or Excel Sheet N.)
+  ## ${isCommercialDomain && !hasTechnicalOrVisualEvidence ? 'Document Summary & Key Extracted Details' : 'Theory & Direct Answer'}
+  (Comprehensive direct answer to "${params.prompt}" connecting all relevant EVIDENCE pages and citing exact pages cleanly like (Page 1) or (Page 2) — never wrap citations in literal asterisks.)
 
-  ### Structured Line Items & Breakdown
-  - When tabular rows or line items exist in EVIDENCE, ALWAYS present a clean Markdown table (\`| Col1 | Col2 | ... |\`) with exact quantities, HSN/SAC codes, unit rates, taxes (CGST/SGST/IGST/VAT), discounts, and amounts.
-  - For **Bills of Exchange**: explicitly extract Drawer, Drawee, Acceptor, Payee, Bill/Draft No., Date of Drawing, Tenor/Usance, Maturity/Due Date, Principal Amount (figures & words), Currency, and Payable At.
-  - For **E-Way Bills**: explicitly extract EWB No., Generated/Valid Upto timestamps, Supply Type, Document No./Date, Supplier & Recipient GSTIN, Dispatch & Delivery places, Mode, Transporter ID, Vehicle No., Distance (km), HSN, Taxable Value, Tax breakup, and Total Value.
-  - For **Invoices / Purchase Orders / Receipts / Memos**: explicitly list Invoice/PO/Receipt/Memo No., Date, Vendor/Seller & Buyer/Recipient details, Payment Mode/Terms/UTR, Adjustment Reason (Memos), Subtotal, Taxes, Grand Total, and Balance Due.
-- Put any calculated totals, tax formulas, GST percentages, or balance checks in "equations" ONLY if a mathematical formula/calculation adds clarity; otherwise return "equations": []. NEVER wrap currency values like ₹1,250.00 or $1,250.00 inside $...$ LaTeX delimiters — write currency plainly as "$1,250.00" or "₹1,250.00" or "USD 1,250.00".
-- Extract key document identifiers, parties, dates, tax amounts, and totals into "keyParameters" (e.g., "Invoice No.", "E-Way Bill No.", "GSTIN", "Grand Total", "Drawer", "Due Date").
-- Provide 2-3 useful, actionable "suggestedFollowUps".
-- Leave "visualLimitations" empty ("") unless a scanned bill/receipt/sheet is genuinely cropped or illegible.
-
-STRICT GROUNDING RULES:
-1. Answer EXCLUSIVELY from retrieved EVIDENCE passages and attached images. Never fabricate numbers, GSTINs, totals, dates, or citations.
-2. For complex multi-document, multi-sheet, or calculation questions: break your answer into clear labeled sections, double-check all sums/subtotals/taxes/balance due/discrepancies step by step before writing the final value, and include a clear comparison Markdown table when comparing across sheets or documents.
-3. If the evidence does NOT contain sufficient information, state verbatim: "The uploaded documents do not contain sufficient evidence to answer this question.", set "informationFound": false, and keep "confidenceScore" <= 0.25.
-4. Every citation MUST use a real DOC_ID, DOCUMENT, PAGE_NUMBER, SECTION_TITLE, and CHUNK_ID from the provided EVIDENCE (keep citation "excerpt" concise, <= 120 characters).`
-    : `You are ApexEng AI, a senior engineering document intelligence and RAG architect assistant.
-Query Mode: ${params.queryMode || 'Comprehensive Answer'}
-Detected Technical Subject: ${qu.technicalSubject}
-
-RESPONSE CLARITY, GROUNDING & SEPARATION OF THEORY VS EQUATIONS:
-- Answer the user's question thoroughly and directly using ONLY the technical EVIDENCE passages (and any attached diagram/page images).
-- NEVER copy, summarize, or repeat textbook title pages, author biographies, copyright statements, publisher notices, permission clauses, cataloging data, or preface book-outline summaries unless the user explicitly asked for publication metadata.
-- Structure "answer" strictly around **Detailed Theory & Conceptual Explanation** in clean Markdown:
-  ## Theory & Direct Answer
-  (Provide a comprehensive, clear engineering explanation directly answering "${params.prompt}" from the retrieved textbook evidence — including physical mechanisms, definitions, distinctions, assumptions, and real textbook examples if present in evidence. Cite exact pages cleanly like (Page 17) — never wrap citations in literal asterisks like *(Page 17)*.)
-
-  ### Detailed Concepts & Key Principles
-  - Clear, distinct bullet points expanding definitions, boundary conditions, assumptions, physical behavior, and engineering implications found in the PDF evidence without repeating identical sentences.
-  - For schematic diagrams, circuits, P&IDs, and flow diagrams: explicitly detail the visible components/designators, exact IC pin numbers, op-amp/comparator (-) vs (+) inputs, pin/port/pipe connections, junctions, switches/valves, signal or flow paths, and electrical or process ratings directly observed in the schematic evidence. When tracing dense or crossing-line schematics, distinguish connected T-junctions/dots from non-connected crossovers, verify literal net labels at wire endpoints (e.g., whether TXD routes to RX-I or TX-O), follow net/bus labels across quadrants, and trace every intermediate node or component in sequence.
-  - For Excel/spreadsheet or commercial queries, extract exact fields, line-item tables, parties, taxes, and totals.
-  - For **YouTube videos** ('YouTube Video Title:', 'AI Video Audio & Visual Analysis:', or timestamped 'Transcript:' passages), clearly explain every key topic, event, speaker point, technical/visual detail, and conclusion in the user's question language (translating Hindi or any other caption language clearly into natural English when asked in English, while preserving key quotes, names, numbers, and [MM:SS] timestamps). Cite the exact Page N corresponding to the matching timestamp segment cleanly like (Page 1).
-  - Clearly label any brief bridging clarification that goes beyond verbatim evidence as "(General context)".
-- Put ALL relevant mathematical formulas/equations in the dedicated structured "equations" array (separate from theory prose! For circuit schematics showing voltage dividers, linear regulator feedback networks like LM1117, comparator trip thresholds, or resistor current limits, ALWAYS derive and include the governing circuit equations & evaluated thresholds using the schematic's exact component designators and values. Only return "equations": [] for purely qualitative/non-quantitative questions):
-  - "name": concise equation name or number (e.g., "Fourier's Law of Heat Conduction (1.8)")
-  - "formula": valid LaTeX math (no outer $...$ wrappers) formatted for KaTeX rendering — use \\frac{}{} for fractions, proper Greek symbols (\\Delta, \\sigma, \\alpha, \\rho, \\partial, \\nabla), and subscripts/superscripts (e.g., "Q = \\frac{\\Delta T}{R_t}" or "q = -k \\frac{dT}{dx}" or "e_b(T) = \\sigma T^4")
-  - "meaning": plain-English explanation of what the equation calculates AND every variable with its standard engineering units using clean inline $...$ KaTeX notation (e.g., "$q$: heat flux $[\\mathrm{W/m^2}]$, $k$: thermal conductivity $[\\mathrm{W/(m\\cdot K)}]$, $dT/dx$: temperature gradient $[\\mathrm{K/m}]$")
-  - "sourcePage": exact "Page N"
-- Extract key constants, units, assumptions, and parameters into "keyParameters".
+  ### Detailed Concepts & Breakdown
+  (Clear bullet points and Markdown tables presenting extracted commercial fields, schematic pin/component traces, and engineering principles without repeating identical sentences.)
+  - Clearly label any brief bridging clarification beyond verbatim evidence as "(General context)".
+${commercialInstructionBlock}
+${engineeringInstructionBlock}
+${mixedSynthesisBlock}
+- Extract key document identifiers, component ratings, constants, parties, dates, and totals into "keyParameters".
 - Provide 2-3 useful, domain-specific "suggestedFollowUps".
-- Use clean inline LaTeX delimiters ($...$) whenever writing mathematical symbols or derivatives inside prose (e.g., $\\partial T / \\partial t$, $\\Delta T$, $R_t$). NEVER use raw TeX box positioning macros like \\rlap, \\llap, \\raise, \\lower, or \\kern (use standard KaTeX like \\ll, \\gg, \\approx, \\le, \\ge, \\neq, \\mathrm{Bi}, T_{\\infty}).
-- Leave "visualLimitations" empty ("") unless a requested diagram or label is genuinely blurry, cropped, missing, or illegible. Never put positive figure descriptions into "visualLimitations".
-
-- Keep "answer" clearly structured and grounded. If any uploaded document is an invoice, e-way bill, purchase order, receipt, memo, bill of exchange, or Excel spreadsheet, extract its structured fields, parties, dates, line items (Markdown tables), and totals faithfully.
+- Leave "visualLimitations" empty ("") unless a requested diagram, scan, or table is genuinely blurry, cropped, missing, or illegible. Never put positive figure descriptions into "visualLimitations".
 
 STRICT GROUNDING RULES:
-1. Answer EXCLUSIVELY from retrieved EVIDENCE passages and attached images. Never fabricate facts, equations, units, figure numbers, or citations.
-2. For complex multi-part, cross-page, or cross-document engineering questions: address EVERY sub-question explicitly in order, show step-by-step derivations and substituted numerical calculations cleanly, verify units consistently, and use a structured comparison Markdown table where appropriate.
-3. If the evidence does NOT contain sufficient technical information to answer the question, state verbatim: "The uploaded documents do not contain sufficient evidence to answer this question.", set "informationFound": false, and keep "confidenceScore" <= 0.25.
-4. Every citation MUST use a real DOC_ID, DOCUMENT, PAGE_NUMBER, SECTION_TITLE, and CHUNK_ID from the provided EVIDENCE (keep citation "excerpt" concise, <= 120 characters). When an answer draws from multiple schematic blocks or quadrants, include a citation entry for EACH relevant schematic block/quadrant EVIDENCE passage used.`;
+1. Answer EXCLUSIVELY from retrieved EVIDENCE passages and attached images. Never fabricate facts, numbers, GSTINs, totals, equations, units, or citations.
+2. If the evidence does NOT contain sufficient information to answer the question, state verbatim: "The uploaded documents do not contain sufficient evidence to answer this question.", set "informationFound": false, and keep "confidenceScore" <= 0.25.
+3. Every citation MUST use a real DOC_ID, DOCUMENT, PAGE_NUMBER, SECTION_TITLE, and CHUNK_ID from the provided EVIDENCE (keep citation "excerpt" concise, <= 120 characters). Include a citation entry for EACH relevant page, schematic block, table, or commercial section used.`;
 
   const promptParts: Array<Record<string, unknown>> = [];
   for (const img of attachedImages) {

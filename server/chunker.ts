@@ -167,6 +167,9 @@ function detectSectionHeadingLine(line: string): string | undefined {
   if (
     /^(?:Part\s+[IVX]+\b|Chapter\s+\d+\b|\d+\.\s+[A-Z][a-zA-Z0-9\s,:'’()-]{2,}|§?\d+\.\d+(?:\.\d+)?\s+[A-Z][a-zA-Z0-9\s,:'’()-]{2,})/.test(
       t
+    ) ||
+    /^(?:Section\s+\d+(?:\.\d+)*\b|Part\s+[A-Z]\b|(?:Tax|Commercial)\s+Invoice\b|Purchase\s+Order\b|E-?Way\s+Bill\b|Bill\s+of\s+Exchange\b|Payment\s+Receipt\b|(?:Credit|Debit|Office)\s+Memo\b)/i.test(
+      t
     )
   ) {
     return t.replace(/^§\s*/, '').trim();
@@ -571,29 +574,36 @@ export function chunkExtractedPages(
     // 1. NEVER merge across document-role transitions (e.g. TOC/Front-Matter -> Chapter 1 body!)
     const roleChanged = Boolean(prev && prev.chunkRole !== seg.chunkRole);
 
-    // 2. Break cleanly before any new Chapter/Section heading once current chunk has >= 45 tokens
+    // 2. Break cleanly before any new Chapter/Section/Commercial heading, or across page boundaries when switching document types
     const sectionBoundary = Boolean(
       prev &&
         seg.isHeadingStart &&
         seg.chunkRole === 'body' &&
-        currentTokens >= 45
+        (currentTokens >= 45 || prev.pageNumber !== seg.pageNumber)
+    );
+    const mixedPageDomainSwitch = Boolean(
+      prev &&
+        prev.pageNumber !== seg.pageNumber &&
+        (isCommercialOrTransactionalText(prev.text) !== isCommercialOrTransactionalText(seg.text) ||
+          (prev.contentType === 'table' && seg.contentType !== 'table' && currentTokens >= 60))
     );
 
     // 3. Keep equation + explanation or table blocks atomic up to 1.2x targetTokens
     const keepTogether = Boolean(
       prev &&
         !roleChanged &&
+        !mixedPageDomainSwitch &&
         (seg.contentType === 'table' || seg.hasEquationOrDef) &&
         currentTokens + seg.tokens <= Math.round(targetTokens * 1.2)
     );
 
     const exceedsLimit = currentSegments.length > 0 && currentTokens + seg.tokens > targetTokens && !keepTogether;
 
-    if (roleChanged || sectionBoundary || exceedsLimit) {
+    if (roleChanged || sectionBoundary || mixedPageDomainSwitch || exceedsLimit) {
       flushChunk();
 
-      if (roleChanged || sectionBoundary) {
-        // Start clean without bleeding prior section/front-matter overlap into the new section
+      if (roleChanged || sectionBoundary || mixedPageDomainSwitch) {
+        // Start clean without bleeding prior section/front-matter/page-domain overlap into the new section
         currentSegments = [];
         currentTokens = 0;
       } else {

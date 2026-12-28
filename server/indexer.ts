@@ -492,7 +492,7 @@ export async function processAndIndexDocument(
       (pCfg.enableVisualDetection &&
         (pCfg.processingMode !== 'fast' ||
           cp.isScannedPdf ||
-          (cp.pageCount > 0 && cp.pageCount <= 15) ||
+          (cp.pageCount > 0 && cp.pageCount <= 30) ||
           mode === 'retry_vision' ||
           mode === 'retry_failed_pages')));
 

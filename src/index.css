@@ -93,22 +93,44 @@
     linear-gradient(to right, var(--grid-minor) 1px, transparent 1px),
     linear-gradient(to bottom, var(--grid-minor) 1px, transparent 1px);
   background-size:
-    100% 100%,
-    100% 100%,
-    100% 100%,
+    125% 125%,
+    125% 125%,
+    125% 125%,
     96px 96px,
     96px 96px,
     24px 24px,
     24px 24px;
+  animation: apex-blueprint-drift 22s ease-in-out infinite alternate;
 }
 
 /* Semantic Glassmorphism Surfaces */
 .glass-header {
+  position: relative;
   background-color: var(--bg-header);
   border-bottom: 1px solid var(--border-glass);
   backdrop-filter: blur(18px);
   -webkit-backdrop-filter: blur(18px);
   box-shadow: 0 6px 28px rgba(2, 6, 23, 0.22);
+}
+
+.glass-header::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(245, 158, 11, 0.45) 35%,
+    rgba(56, 189, 248, 0.38) 55%,
+    rgba(234, 88, 12, 0.45) 75%,
+    transparent 100%
+  );
+  background-size: 220% 100%;
+  animation: apex-trace-sweep 9s linear infinite;
 }
 
 .glass-sidebar {
@@ -126,16 +148,23 @@
   box-shadow:
     0 18px 42px -18px rgba(2, 6, 23, 0.45),
     inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  transition: border-color 220ms ease, box-shadow 240ms ease;
 }
 
 .glass-subcard {
   background-color: var(--bg-subcard);
   border: 1px solid var(--border-subtle);
-  transition: border-color 180ms ease, background-color 180ms ease, transform 180ms ease;
+  transition: border-color 200ms ease, background-color 200ms ease, transform 200ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 200ms ease;
 }
 
 .glass-subcard:hover {
   border-color: var(--border-accent);
+  box-shadow: 0 8px 22px -14px rgba(245, 158, 11, 0.25);
+}
+
+button.glass-subcard:hover,
+.apex-interactive-card:hover {
+  transform: translateY(-1.5px);
 }
 
 .glass-composer {
@@ -156,32 +185,308 @@
 }
 
 .equation-shell {
+  position: relative;
+  overflow: hidden;
   background-color: var(--bg-subcard);
   border: 1px solid var(--border-accent);
   box-shadow: inset 0 1px 0 rgba(245, 158, 11, 0.08);
+}
+
+.equation-shell::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: -40%;
+  width: 45%;
+  height: 1.5px;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, rgba(251, 191, 36, 0.72), transparent);
+  animation: apex-equation-beam 6.5s ease-in-out infinite;
 }
 
 .katex-equation-card {
   background-color: var(--equation-bg) !important;
   border-color: var(--border-accent) !important;
   color: var(--equation-text) !important;
+  transition: border-color 180ms ease, transform 180ms ease;
 }
 
-/* Brand Gradient Accent (Amber -> Copper) */
+/* Brand Gradient Accent (Amber -> Copper) + Specular Hover Sheen */
 .btn-amber-copper {
+  position: relative;
+  overflow: hidden;
   background-image: linear-gradient(135deg, #f59e0b 0%, #ea580c 100%);
   color: #ffffff;
   box-shadow: 0 8px 22px -6px rgba(245, 158, 11, 0.42);
-  transition: filter 160ms ease, transform 140ms ease, box-shadow 160ms ease;
+  transition: filter 160ms ease, transform 160ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 180ms ease;
+}
+
+.btn-amber-copper::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(105deg, transparent 10%, rgba(255, 255, 255, 0.28) 50%, transparent 90%);
+  transform: translateX(-160%);
+  pointer-events: none;
+}
+
+.btn-amber-copper:hover:not(:disabled)::after {
+  animation: apex-btn-sheen 650ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
 .btn-amber-copper:hover:not(:disabled) {
-  filter: brightness(1.08);
-  box-shadow: 0 10px 26px -5px rgba(234, 88, 12, 0.5);
+  filter: brightness(1.07);
+  transform: translateY(-1px);
+  box-shadow: 0 12px 28px -6px rgba(234, 88, 12, 0.52);
 }
 
 .btn-amber-copper:active:not(:disabled) {
   transform: translateY(0.5px);
+}
+
+/* Domain-Aligned Engineering Animations */
+.apex-brand-mark {
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 240ms ease;
+}
+
+.apex-brand-mark:hover {
+  transform: scale(1.05);
+}
+
+.apex-hero-ring {
+  position: relative;
+  animation: apex-hero-float 5.5s ease-in-out infinite;
+}
+
+.apex-hero-ring::after {
+  content: '';
+  position: absolute;
+  inset: -4px;
+  border-radius: inherit;
+  border: 1px solid rgba(251, 191, 36, 0.36);
+  opacity: 0;
+  pointer-events: none;
+  animation: apex-beacon-ring 3.4s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.apex-status-beacon {
+  position: relative;
+}
+
+.apex-status-beacon::after {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border-radius: 9999px;
+  background-color: currentColor;
+  opacity: 0.45;
+  animation: apex-beacon-ring 2.6s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.apex-msg-enter {
+  animation: apex-slide-up-fade 300ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.apex-evidence-card {
+  animation: apex-slide-up-fade 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.apex-pdf-pane-enter {
+  animation: apex-slide-left-fade 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.apex-doc-scanning {
+  position: relative;
+  overflow: hidden;
+}
+
+.apex-doc-scanning::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 42%;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, rgba(56, 189, 248, 0.14), rgba(245, 158, 11, 0.12), transparent);
+  animation: apex-optical-scan 2.2s ease-in-out infinite;
+}
+
+.apex-dropzone-scan {
+  position: relative;
+  overflow: hidden;
+}
+
+.apex-dropzone-scan::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  top: 0;
+  opacity: 0;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, #f59e0b, #38bdf8, transparent);
+  transition: opacity 200ms ease;
+}
+
+.apex-dropzone-scan:hover::before,
+.apex-dropzone-scan.is-dragging::before {
+  opacity: 0.85;
+  animation: apex-vertical-scan 2.6s ease-in-out infinite;
+}
+
+.apex-pipeline-loader {
+  position: relative;
+  overflow: hidden;
+}
+
+.apex-pipeline-progress {
+  position: relative;
+  height: 2px;
+  width: 100%;
+  border-radius: 9999px;
+  overflow: hidden;
+  background: rgba(148, 163, 184, 0.16);
+}
+
+.apex-pipeline-progress::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  border-radius: 9999px;
+  background: linear-gradient(90deg, transparent, #f59e0b, #38bdf8, #34d399, transparent);
+  animation: apex-laser-sweep 1.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes apex-blueprint-drift {
+  0% {
+    background-position: 0% 0%, 100% 0%, 50% 100%, 0 0, 0 0, 0 0, 0 0;
+  }
+  100% {
+    background-position: 8% 6%, 92% 8%, 46% 96%, 0 0, 0 0, 0 0, 0 0;
+  }
+}
+
+@keyframes apex-trace-sweep {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+@keyframes apex-equation-beam {
+  0%, 100% {
+    transform: translateX(0%);
+    opacity: 0.25;
+  }
+  50% {
+    transform: translateX(310%);
+    opacity: 0.85;
+  }
+}
+
+@keyframes apex-btn-sheen {
+  0% {
+    transform: translateX(-160%);
+  }
+  100% {
+    transform: translateX(360%);
+  }
+}
+
+@keyframes apex-hero-float {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-2.5px);
+  }
+}
+
+@keyframes apex-beacon-ring {
+  0% {
+    transform: scale(0.95);
+    opacity: 0.6;
+  }
+  75%, 100% {
+    transform: scale(1.9);
+    opacity: 0;
+  }
+}
+
+@keyframes apex-slide-up-fade {
+  0% {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes apex-slide-left-fade {
+  0% {
+    opacity: 0;
+    transform: translateX(14px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes apex-optical-scan {
+  0% {
+    transform: translateX(-120%);
+  }
+  100% {
+    transform: translateX(320%);
+  }
+}
+
+@keyframes apex-vertical-scan {
+  0% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(220px);
+  }
+  100% {
+    transform: translateY(0);
+  }
+}
+
+@keyframes apex-laser-sweep {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-ambient-bg,
+  .glass-header::after,
+  .equation-shell::before,
+  .btn-amber-copper::after,
+  .apex-hero-ring,
+  .apex-hero-ring::after,
+  .apex-status-beacon::after,
+  .apex-msg-enter,
+  .apex-evidence-card,
+  .apex-pdf-pane-enter,
+  .apex-doc-scanning::after,
+  .apex-dropzone-scan::before,
+  .apex-pipeline-progress::after {
+    animation: none !important;
+    transition: none !important;
+  }
 }
 
 /* Light-Mode Contrast Safety & Palette Adaptation for Modals, Panels & PDF Controls */

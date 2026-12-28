@@ -733,11 +733,13 @@ export default function App() {
               <div
                 key={doc.id}
                 onClick={() => toggleDocSelection(doc.id)}
-                className={`p-3 rounded-xl border transition-all cursor-pointer group ${
+                className={`p-3 rounded-xl border transition-all cursor-pointer group apex-interactive-card ${
                   isSelected
                     ? 'bg-amber-500/12 border-amber-500/50 shadow-md shadow-amber-950/30'
                     : 'glass-subcard'
-                } ${isPreviewing ? 'ring-1 ring-amber-400/70' : ''}`}
+                } ${isPreviewing ? 'ring-1 ring-amber-400/70' : ''} ${
+                  isProcessing || doc.multimodalStatus === 'processing' ? 'apex-doc-scanning' : ''
+                }`}
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex items-start space-x-2.5 min-w-0 flex-1">
@@ -942,7 +944,7 @@ export default function App() {
             <Menu className="w-4 h-4" />
           </button>
 
-          <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl btn-amber-copper flex items-center justify-center shrink-0">
+          <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl btn-amber-copper apex-brand-mark flex items-center justify-center shrink-0">
             <Cpu className="w-4 h-4 sm:w-5 sm:h-5 text-white keep-white-ink" />
           </div>
           <div className="min-w-0">
@@ -1019,10 +1021,10 @@ export default function App() {
             <span
               className={`w-2 h-2 rounded-full ${
                 serverOffline || !health
-                  ? 'bg-red-400'
+                  ? 'bg-red-400 text-red-400'
                   : isSystemHealthy
-                    ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]'
-                    : 'bg-amber-400'
+                    ? 'bg-emerald-400 text-emerald-400 apex-status-beacon shadow-[0_0_8px_rgba(52,211,153,0.7)]'
+                    : 'bg-amber-400 text-amber-400'
               }`}
             />
             <span className="hidden md:inline text-[11px]">{systemStatusLabel}</span>
@@ -1099,7 +1101,7 @@ export default function App() {
                 onSwitchToUpload={() => setActiveTab('upload')}
               />
               {previewDoc && (
-                <div className="fixed inset-0 z-40 lg:static lg:z-auto lg:w-[46%] lg:min-w-[380px] lg:max-w-[740px] min-h-0 flex flex-col overflow-hidden">
+                <div className="fixed inset-0 z-40 lg:static lg:z-auto lg:w-[46%] lg:min-w-[380px] lg:max-w-[740px] min-h-0 flex flex-col overflow-hidden apex-pdf-pane-enter">
                   <PdfViewer
                     doc={previewDoc}
                     targetPage={previewTargetPage}
@@ -1133,9 +1135,9 @@ export default function App() {
                 {/* Independently Scrollable Chat Feed */}
                 <div className="flex-1 min-h-0 overflow-y-auto p-4 md:p-6 space-y-5">
                   {chatHistory.length === 0 && (
-                    <div className="max-w-3xl mx-auto my-4 rounded-2xl glass-card p-6 md:p-8 space-y-6">
+                    <div className="max-w-3xl mx-auto my-4 rounded-2xl glass-card apex-msg-enter p-6 md:p-8 space-y-6">
                       <div className="flex items-start space-x-4">
-                        <div className="w-12 h-12 rounded-2xl btn-amber-copper flex items-center justify-center shrink-0">
+                        <div className="w-12 h-12 rounded-2xl btn-amber-copper apex-hero-ring flex items-center justify-center shrink-0">
                           <ShieldCheck className="w-6 h-6 text-white keep-white-ink" />
                         </div>
                         <div className="space-y-1.5">
@@ -1196,7 +1198,7 @@ export default function App() {
                       ref={(el) => {
                         messageRefs.current[msg.id] = el;
                       }}
-                      className={`flex flex-col ${msg.type === 'user' ? 'items-end' : 'items-start'}`}
+                      className={`flex flex-col apex-msg-enter ${msg.type === 'user' ? 'items-end' : 'items-start'}`}
                     >
                       {msg.type === 'user' ? (
                         <div className="btn-amber-copper px-4 py-3 rounded-2xl rounded-tr-sm max-w-2xl text-sm font-medium keep-white-ink">
@@ -1461,16 +1463,19 @@ export default function App() {
                   ))}
 
                   {isQuerying && (
-                    <div className="flex items-center space-x-3 glass-card p-4 rounded-xl max-w-md">
-                      <RefreshCw className="w-4 h-4 text-amber-400 animate-spin shrink-0" />
-                      <div className="flex flex-col space-y-0.5">
-                        <span className="text-xs font-medium text-white">
-                          Searching documents & deriving answer...
-                        </span>
-                        <span className="text-[11px] text-slate-400">
-                          Reviewing relevant sections, equations, and page references
-                        </span>
+                    <div className="glass-card apex-pipeline-loader apex-msg-enter p-4 rounded-xl max-w-md space-y-2.5">
+                      <div className="flex items-center space-x-3">
+                        <RefreshCw className="w-4 h-4 text-amber-400 animate-spin shrink-0" />
+                        <div className="flex flex-col space-y-0.5">
+                          <span className="text-xs font-medium text-white">
+                            Searching documents &amp; deriving answer...
+                          </span>
+                          <span className="text-[11px] text-slate-400">
+                            Reviewing relevant sections, diagrams, equations &amp; page citations
+                          </span>
+                        </div>
                       </div>
+                      <div className="apex-pipeline-progress" />
                     </div>
                   )}
 
@@ -1540,7 +1545,7 @@ export default function App() {
               </section>
 
               {previewDoc && (
-                <div className="fixed inset-0 z-40 lg:static lg:z-auto lg:w-[46%] lg:min-w-[380px] lg:max-w-[740px] min-h-0 flex flex-col overflow-hidden">
+                <div className="fixed inset-0 z-40 lg:static lg:z-auto lg:w-[46%] lg:min-w-[380px] lg:max-w-[740px] min-h-0 flex flex-col overflow-hidden apex-pdf-pane-enter">
                   <PdfViewer
                     doc={previewDoc}
                     targetPage={previewTargetPage}

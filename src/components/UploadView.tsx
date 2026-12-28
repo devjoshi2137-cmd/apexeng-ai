@@ -133,9 +133,9 @@ export const UploadView: React.FC<UploadViewProps> = ({
               handleFilesChosen(e.dataTransfer.files);
             }}
             onClick={() => inputRef.current?.click()}
-            className={`rounded-2xl border-2 border-dashed p-10 text-center cursor-pointer transition-all ${
+            className={`rounded-2xl border-2 border-dashed p-10 text-center cursor-pointer transition-all apex-dropzone-scan ${
               isDragging
-                ? 'border-amber-400 bg-amber-500/10'
+                ? 'border-amber-400 bg-amber-500/10 is-dragging'
                 : 'glass-card hover:border-amber-500/50'
             }`}
           >

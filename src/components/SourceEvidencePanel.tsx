@@ -112,7 +112,8 @@ export const SourceEvidencePanel: React.FC<SourceEvidencePanelProps> = ({
           return (
             <div
               key={`${cite.chunkId || idx}-${idx}`}
-              className="rounded-xl glass-subcard p-3 flex flex-col justify-between gap-2.5 group"
+              style={{ animationDelay: `${Math.min(idx * 45, 225)}ms` }}
+              className="rounded-xl glass-subcard apex-interactive-card apex-evidence-card p-3 flex flex-col justify-between gap-2.5 group"
             >
               <div className="flex items-start gap-3">
                 {/* Thumbnail / PDF Page Preview or Spreadsheet Sheet Icon */}
